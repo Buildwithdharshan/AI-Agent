@@ -1,0 +1,15 @@
+{"id": "Q01", "type": "answerable", "question": "Where is Helios Systems headquartered?", "expected_contains": ["coimbatore"], "expected_page": 1}
+{"id": "Q02", "type": "answerable", "question": "In what year was Helios Systems founded and who founded it?", "expected_contains": ["2019", "arun", "meera"], "expected_page": 1}
+{"id": "Q03", "type": "answerable", "question": "How many days per week can employees work remotely?", "expected_contains": ["3"], "expected_page": 1}
+{"id": "Q04", "type": "answerable", "question": "What are the core collaboration hours for hybrid teams?", "expected_contains": ["11:00", "3:00"], "expected_page": 1}
+{"id": "Q05", "type": "answerable", "question": "How many days of paid annual leave do full-time employees receive?", "expected_contains": ["22"], "expected_page": 2}
+{"id": "Q06", "type": "answerable", "question": "What is the annual hardware stipend amount for each engineer?", "expected_contains": ["28,000"], "expected_page": 2}
+{"id": "Q07", "type": "answerable", "question": "What is the standard resignation notice period for permanent staff?", "expected_contains": ["60"], "expected_page": 2}
+{"id": "Q08", "type": "answerable", "question": "What is the minimum required password length?", "expected_contains": ["14"], "expected_page": 3}
+{"id": "Q09", "type": "answerable", "question": "How often do automated database backups run and how long are they retained?", "expected_contains": ["6", "30"], "expected_page": 3}
+{"id": "Q10", "type": "answerable", "question": "Within how many hours must critical security incidents be reported?", "expected_contains": ["2"], "expected_page": 3}
+{"id": "U01", "type": "unanswerable", "question": "What is the company CEO's home street address?", "expected_contains": [], "expected_page": null}
+{"id": "U02", "type": "unanswerable", "question": "What is the recipe for South Indian masala dosa?", "expected_contains": [], "expected_page": null}
+{"id": "U03", "type": "unanswerable", "question": "What was Helios Systems' stock price on NASDAQ yesterday?", "expected_contains": [], "expected_page": null}
+{"id": "U04", "type": "unanswerable", "question": "What dental reimbursement limit is offered in Singapore?", "expected_contains": [], "expected_page": null}
+{"id": "U05", "type": "unanswerable", "question": "What is the Wi-Fi password for the guest network?", "expected_contains": [], "expected_page": null}

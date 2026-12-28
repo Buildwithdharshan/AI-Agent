@@ -1,0 +1,104 @@
+%PDF-1.4
+%‚„œ”
+1 0 obj
+<< /Type /Catalog /Pages 2 0 R >>
+endobj
+2 0 obj
+<< /Type /Pages /Kids [5 0 R 7 0 R 9 0 R] /Count 3 >>
+endobj
+3 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>
+endobj
+4 0 obj
+<< /Length 1319 >>
+stream
+BT
+/F1 11 Tf
+50 750 Td
+15 TL
+(Helios Systems Employee Handbook 2026 - Page 1) Tj T*
+(Company Headquarters: Helios Systems is headquartered in Coimbatore, Tamil Nadu.) Tj T*
+(Founded Year: Helios Systems was founded in 2019 by Arun Kumar and Meera Nair.) Tj T*
+(Working Hours: Standard office hours are 9:30 AM to 6:00 PM IST, Monday to Friday.) Tj T*
+(Remote Work Policy: Employees may work remotely up to 3 days per week with manager approval.) Tj T*
+(Core collaboration hours for all hybrid teams are 11:00 AM to 3:00 PM IST daily.) Tj T*
+(Additional context padding to verify realistic chunk sizing across page one.) Tj T*
+(All engineers attend the weekly architecture sync every Wednesday at 11:30 AM IST.) Tj T*
+(New hires complete security onboarding during their first five business days on site.) Tj T*
+(Badges are required to enter the main R&D floor and server room after 6:30 PM.) Tj T*
+(Cafeteria lunch service runs between 12:30 PM and 2:00 PM on weekdays.) Tj T*
+(The internal IT helpdesk email is support-desk@helios-internal.example.) Tj T*
+(Laptop refreshes happen every 36 months unless approved earlier by Engineering Leadership.) Tj T*
+(Parking passes for two-wheelers and cars are issued at Gate 2 reception.) Tj T*
+(Monthly all-hands meetings take place on the last Friday of each month.) Tj T*
+ET
+endstream
+endobj
+5 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents 4 0 R >>
+endobj
+6 0 obj
+<< /Length 1094 >>
+stream
+BT
+/F1 11 Tf
+50 750 Td
+15 TL
+(Helios Systems Benefits and Leave Policy - Page 2) Tj T*
+(Annual Paid Leave: Full-time employees receive 22 days of paid annual leave per year.) Tj T*
+(Sick Leave: Employees receive 10 days of paid sick leave each calendar year.) Tj T*
+(Hardware Stipend: Each engineer receives an annual stipend of 28,000 INR for ergonomics.) Tj T*
+(Health Insurance: Medical insurance covers the employee plus spouse and two children up to 600,000 INR.) Tj T*
+(Learning Budget: Every employee gets 15,000 INR per year for books, courses, or certifications.) Tj T*
+(Parental Leave: Primary caregivers are granted 26 weeks of paid parental leave.) Tj T*
+(Notice Period: The standard resignation notice period for permanent staff is 60 days.) Tj T*
+(Reimbursement claims must be submitted in the finance portal within 30 days of purchase.) Tj T*
+(Internet allowance for hybrid employees is 1,200 INR per month.) Tj T*
+(Performance reviews occur twice a year in June and December.) Tj T*
+(Travel per diem for domestic conferences is 2,500 INR per day excluding hotel costs.) Tj T*
+ET
+endstream
+endobj
+7 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents 6 0 R >>
+endobj
+8 0 obj
+<< /Length 917 >>
+stream
+BT
+/F1 11 Tf
+50 750 Td
+15 TL
+(Helios Systems Security and Backup Policy - Page 3) Tj T*
+(Password Length: All company passwords must be at least 14 characters long.) Tj T*
+(Backups: Automated database backups run every 6 hours and are retained for 30 days.) Tj T*
+(Incident Response: Critical security incidents must be reported within 2 hours of detection.) Tj T*
+(VPN Requirement: Accessing staging or production databases remotely requires the WireGuard VPN.) Tj T*
+(Device Encryption: All company laptops must enable full-disk BitLocker encryption.) Tj T*
+(USB Policy: Removable USB flash drives are disabled on engineering workstations.) Tj T*
+(MFA Policy: Multi-factor authentication is mandatory for email, Git, and cloud consoles.) Tj T*
+(Data Retention: Archived audit logs are kept in encrypted cold storage for 365 days.) Tj T*
+(Visitor badges expire automatically at 6:00 PM on the day of issue.) Tj T*
+ET
+endstream
+endobj
+9 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents 8 0 R >>
+endobj
+xref
+0 10
+0000000000 65535 f 
+0000000015 00000 n 
+0000000064 00000 n 
+0000000133 00000 n 
+0000000203 00000 n 
+0000001574 00000 n 
+0000001700 00000 n 
+0000002846 00000 n 
+0000002972 00000 n 
+0000003940 00000 n 
+trailer
+<< /Size 10 /Root 1 0 R >>
+startxref
+4066
+%%EOF

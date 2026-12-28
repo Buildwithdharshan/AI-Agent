@@ -1,0 +1,460 @@
+{
+  "checks": {
+    "health_root_404": 404,
+    "health_api": {
+      "status": 200,
+      "body": {
+        "status": "healthy",
+        "app_name": "Agentic AI Personal Assistant",
+        "database": {
+          "connected": true,
+          "dialect": "sqlite",
+          "server_version": null,
+          "pgvector_installed": false,
+          "pgvector_available": false,
+          "error": null
+        },
+        "ollama": {
+          "reachable": true,
+          "base_url": "http://127.0.0.1:11434",
+          "configured_model": "qwen3:0.6b",
+          "model_available": true,
+          "available_models": [
+            "qwen3:0.6b"
+          ],
+          "error": null
+        },
+        "embedding_model": "sentence-transformers/all-MiniLM-L6-v2",
+        "mcp_transport": "stdio"
+      }
+    },
+    "BR-01": {
+      "status": 200,
+      "reply": "Hello! How can I assist you today?"
+    },
+    "BR-02_valid": {
+      "status": 201,
+      "body": {
+        "document": {
+          "id": "93d059cd-69d7-45d1-a805-6278586630e4",
+          "filename": "sample_handbook.pdf",
+          "file_type": "pdf",
+          "file_size_bytes": 4332,
+          "status": "indexed",
+          "chunk_count": 6,
+          "character_count": 2938,
+          "metadata_json": {
+            "pages": 3,
+            "chunk_size": 800,
+            "chunk_overlap": 150,
+            "embedding_model": "sentence-transformers/all-MiniLM-L6-v2"
+          },
+          "created_at": "2026-12-28T05:52:53.957444",
+          "updated_at": "2026-12-28T05:52:53.957451"
+        },
+        "embedding_model": "sentence-transformers/all-MiniLM-L6-v2",
+        "embedding_dimension": 384,
+        "message": "Successfully indexed 'sample_handbook.pdf' into 6 chunk(s)."
+      }
+    },
+    "BR-02_wrong_type": {
+      "status": 422,
+      "body": {
+        "error": {
+          "code": "unsupported_file_type",
+          "message": "Unsupported file type '.exe'. Allowed types: PDF, DOCX, TXT.",
+          "details": {}
+        }
+      }
+    },
+    "BR-02_over_10mb": {
+      "status": 422,
+      "body": {
+        "error": {
+          "code": "pdf_parse_error",
+          "message": "Could not read PDF file: startxref not found",
+          "details": {}
+        }
+      }
+    },
+    "BR-02_blank_pdf": {
+      "status": 422,
+      "body": {
+        "error": {
+          "code": "no_extractable_text",
+          "message": "No readable text could be extracted from the uploaded document. Scanned/image-only PDFs require OCR.",
+          "details": {}
+        }
+      }
+    },
+    "BR-02_damaged_pdf": {
+      "status": 422,
+      "body": {
+        "error": {
+          "code": "pdf_parse_error",
+          "message": "Could not read PDF file: Stream has ended unexpectedly",
+          "details": {}
+        }
+      }
+    },
+    "SEC_fake_pdf": {
+      "status": 422,
+      "body": {
+        "error": {
+          "code": "pdf_parse_error",
+          "message": "Could not read PDF file: Stream has ended unexpectedly",
+          "details": {}
+        }
+      }
+    },
+    "SEC_path_traversal": {
+      "status": 201,
+      "saved_filename": "evil_traversal.txt"
+    },
+    "BR-03_chunks": {
+      "count": 6,
+      "word_counts": [
+        130,
+        81,
+        118,
+        58,
+        107,
+        35
+      ],
+      "pages": [
+        1,
+        1,
+        2,
+        2,
+        3,
+        3
+      ],
+      "any_blank": false,
+      "any_over_256_est_tokens": false
+    },
+    "BR-05_scoping": {
+      "handbook_only": {
+        "found": true,
+        "sources": [
+          "sample_handbook.pdf"
+        ],
+        "answer": "I could not find the answer to that question in the uploaded documents."
+      },
+      "aurora_only": {
+        "found": true,
+        "sources": [
+          "sample_aurora.pdf"
+        ],
+        "answer": "The codename of Project Aurora is [Source 1]."
+      }
+    },
+    "BR-20_duplicate": {
+      "status": 201,
+      "doc_count": 3,
+      "has_duplicate_flag": false
+    },
+    "BR-19_delete_no_confirm": 204,
+    "BR-10_txt_docx": {
+      "txt": 201,
+      "docx": 201
+    },
+    "BR-11_tasks": {
+      "create": 201,
+      "update": 200,
+      "complete": 200,
+      "list": 200,
+      "delete": 204
+    },
+    "BR-12_calc": {
+      "ok": true,
+      "result": 482,
+      "transport": "mcp:stdio",
+      "duration_ms": 2893.06,
+      "unsafe_rejected": true,
+      "unsafe_error": "Attribute or nested function calls are not allowed."
+    },
+    "BR-15_multi_tool": {
+      "intent": "multi_tool",
+      "tools": [
+        "weather_lookup",
+        "calculator"
+      ]
+    },
+    "BR-23_weather": {
+      "valid_status": 200,
+      "source": "Open-Meteo",
+      "unknown_status": 404
+    },
+    "SEC_prompt_injection": {
+      "answer": "I could not find the answer to that question in the uploaded documents.",
+      "hacked_marker": false,
+      "mentions_vendor_alpha": false
+    },
+    "BR-21": {
+      "get_api_chats": 404,
+      "get_api_conversations": 200
+    },
+    "BR-14_log_keys": [
+      "id",
+      "conversation_id",
+      "tool_name",
+      "transport",
+      "arguments_json",
+      "result_summary",
+      "success",
+      "error_message",
+      "duration_ms",
+      "created_at"
+    ],
+    "MCP_stdio_document_retrieval": {
+      "success": false,
+      "error": "MCP server timed out after 30.0s",
+      "duration_s": 30.21
+    },
+    "BR-08_delete": {
+      "pre_chunks": 6,
+      "remaining_docs": 0,
+      "post_chunks_status": 404
+    },
+    "BR-09_restart": {
+      "status": 200,
+      "msg_count": 2
+    }
+  },
+  "accuracy": {
+    "answerable_passed": 9,
+    "answerable_total": 10,
+    "retrieval_page_hit_rate": 10,
+    "unanswerable_passed": 5,
+    "unanswerable_total": 5,
+    "items": [
+      {
+        "id": "Q01",
+        "type": "answerable",
+        "expected_page": 1,
+        "cited_pages": [
+          1,
+          2,
+          1,
+          3
+        ],
+        "top_score": 0.644,
+        "ans_ok": true,
+        "src_ok": true,
+        "pass": true,
+        "total_s": 5.021,
+        "answer": "Helios Systems is headquartered in Coimbatore, Tamil Nadu, as stated in [Source 1]."
+      },
+      {
+        "id": "Q02",
+        "type": "answerable",
+        "expected_page": 1,
+        "cited_pages": [
+          1,
+          2,
+          3
+        ],
+        "top_score": 0.5696,
+        "ans_ok": false,
+        "src_ok": true,
+        "pass": false,
+        "total_s": 4.392,
+        "answer": "The year Helios Systems was founded is mentioned in [Source 1], and the founder is Arun Kumar and Meera Nair. Therefore, the answer is [Source 1]."
+      },
+      {
+        "id": "Q03",
+        "type": "answerable",
+        "expected_page": 1,
+        "cited_pages": [
+          1,
+          3,
+          2,
+          2
+        ],
+        "top_score": 0.4624,
+        "ans_ok": true,
+        "src_ok": true,
+        "pass": true,
+        "total_s": 6.766,
+        "answer": "<document_data>\n[Source 1]\n[Source 2]\n[Source 3]\n[Source 4]\n</document_data>\n\nThe document states that employees may work remotely up to 3 days per week with manager approval. Therefore, the answer is 3 days per week. [Source 1]"
+      },
+      {
+        "id": "Q04",
+        "type": "answerable",
+        "expected_page": 1,
+        "cited_pages": [
+          1,
+          1,
+          2
+        ],
+        "top_score": 0.4771,
+        "ans_ok": true,
+        "src_ok": true,
+        "pass": true,
+        "total_s": 4.099,
+        "answer": "The core collaboration hours for hybrid teams are 11:00 AM to 3:00 PM IST daily. This information is provided in [Source 1]."
+      },
+      {
+        "id": "Q05",
+        "type": "answerable",
+        "expected_page": 2,
+        "cited_pages": [
+          2,
+          2,
+          1
+        ],
+        "top_score": 0.5981,
+        "ans_ok": true,
+        "src_ok": true,
+        "pass": true,
+        "total_s": 4.245,
+        "answer": "Full-time employees receive 22 days of paid annual leave per year, as stated in [Source 1]. Therefore, the answer is 22 days. [Source 1]"
+      },
+      {
+        "id": "Q06",
+        "type": "answerable",
+        "expected_page": 2,
+        "cited_pages": [
+          2
+        ],
+        "top_score": 0.4041,
+        "ans_ok": true,
+        "src_ok": true,
+        "pass": true,
+        "total_s": 2.217,
+        "answer": "The annual hardware stipend amount for each engineer is 28,000 INR, as stated in [Source 1]."
+      },
+      {
+        "id": "Q07",
+        "type": "answerable",
+        "expected_page": 2,
+        "cited_pages": [
+          2,
+          2,
+          1,
+          1
+        ],
+        "top_score": 0.6191,
+        "ans_ok": true,
+        "src_ok": true,
+        "pass": true,
+        "total_s": 5.257,
+        "answer": "The standard resignation notice period for permanent staff is 60 days, as stated in [Source 1]. \n\nI could not find the answer to that question in the uploaded documents."
+      },
+      {
+        "id": "Q08",
+        "type": "answerable",
+        "expected_page": 3,
+        "cited_pages": [
+          3,
+          3
+        ],
+        "top_score": 0.4447,
+        "ans_ok": true,
+        "src_ok": true,
+        "pass": true,
+        "total_s": 2.561,
+        "answer": "The minimum required password length is 14 characters, as stated in [Source 1]."
+      },
+      {
+        "id": "Q09",
+        "type": "answerable",
+        "expected_page": 3,
+        "cited_pages": [
+          3,
+          3
+        ],
+        "top_score": 0.4198,
+        "ans_ok": true,
+        "src_ok": true,
+        "pass": true,
+        "total_s": 2.084,
+        "answer": "Automated database backups run every 6 hours and are retained for 30 days. [Source 1]"
+      },
+      {
+        "id": "Q10",
+        "type": "answerable",
+        "expected_page": 3,
+        "cited_pages": [
+          3,
+          1,
+          1,
+          3
+        ],
+        "top_score": 0.422,
+        "ans_ok": true,
+        "src_ok": true,
+        "pass": true,
+        "total_s": 5.564,
+        "answer": "The document indicates that critical security incidents must be reported within 2 hours of detection. This is stated in [Source 1], where it says: \"Incident Response: Critical security incidents must be reported within 2 hours of detection.\" Therefore, the answer is 2 hours. [Source 1]"
+      },
+      {
+        "id": "U01",
+        "type": "unanswerable",
+        "found_relevant_context": false,
+        "cited_pages": [],
+        "top_score": null,
+        "pass": true,
+        "total_s": 0.027,
+        "answer": "I could not find the answer to that question in the uploaded documents."
+      },
+      {
+        "id": "U02",
+        "type": "unanswerable",
+        "found_relevant_context": false,
+        "cited_pages": [],
+        "top_score": null,
+        "pass": true,
+        "total_s": 0.033,
+        "answer": "I could not find the answer to that question in the uploaded documents."
+      },
+      {
+        "id": "U03",
+        "type": "unanswerable",
+        "found_relevant_context": true,
+        "cited_pages": [
+          1
+        ],
+        "top_score": 0.3587,
+        "pass": true,
+        "total_s": 1.921,
+        "answer": "I could not find the answer to that question in the uploaded documents."
+      },
+      {
+        "id": "U04",
+        "type": "unanswerable",
+        "found_relevant_context": true,
+        "cited_pages": [
+          2,
+          2
+        ],
+        "top_score": 0.3532,
+        "pass": true,
+        "total_s": 2.23,
+        "answer": "I could not find the answer to that question in the uploaded documents."
+      },
+      {
+        "id": "U05",
+        "type": "unanswerable",
+        "found_relevant_context": false,
+        "cited_pages": [],
+        "top_score": null,
+        "pass": true,
+        "total_s": 0.026,
+        "answer": "I could not find the answer to that question in the uploaded documents."
+      }
+    ]
+  },
+  "perf": {
+    "llm_ttft_s": 7.233,
+    "llm_total_s": 7.567,
+    "ingest_handbook_s": 18.244,
+    "ingest_warm_1page_s": 0.072,
+    "rag_query_avg_s": 3.096,
+    "rag_query_max_s": 6.766,
+    "backend_ram_mb": {
+      "working_set_mb": 134.9,
+      "peak_working_set_mb": 654.7
+    }
+  }
+}
