@@ -8,6 +8,8 @@ from sqlalchemy.orm import Session
 from app.api.deps import get_db
 from app.core.config import get_settings
 from app.db.session import check_database_status
+from app.models.security_event import SecurityEvent
+from sqlalchemy import select
 from app.schemas.health import DatabaseHealth, HealthResponse, OllamaHealth, SettingsSummary
 from app.schemas.task import TaskOut
 from app.services import chat_history_service, task_service
@@ -118,3 +120,32 @@ def get_dashboard_summary(db: Session = Depends(get_db)) -> dict[str, Any]:
         ],
         "ocr": get_ocr_capabilities(),
     }
+
+
+@router.get("/security/events")
+def list_security_events(
+    limit: int = 50,
+    db: Session = Depends(get_db),
+) -> list[dict[str, Any]]:
+    """Read-only privacy-safe security event log (hashes only, no raw user prompts)."""
+    rows = list(
+        db.scalars(
+            select(SecurityEvent)
+            .order_by(SecurityEvent.created_at.desc())
+            .limit(max(1, min(limit, 200)))
+        ).all()
+    )
+    return [
+        {
+            "id": r.id,
+            "event_type": r.event_type,
+            "severity": r.severity,
+            "action_taken": r.action_taken,
+            "source": r.source,
+            "reason_code": r.reason_code,
+            "conversation_id": r.conversation_id,
+            "input_hash": r.input_hash,
+            "created_at": r.created_at.isoformat() if r.created_at else None,
+        }
+        for r in rows
+    ]

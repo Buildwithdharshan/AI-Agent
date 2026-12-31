@@ -86,6 +86,8 @@ async def _handle_document_retrieval(args: DocumentRetrievalArgs) -> dict[str, A
                 db,
                 question=args.question,
                 document_ids=args.document_ids,
+                version_id=args.version_id,
+                version_number=args.version_number,
                 top_k=args.top_k,
                 similarity_threshold=args.similarity_threshold,
             )
@@ -193,12 +195,45 @@ async def _handle_task(args: TaskToolArgs) -> dict[str, Any]:
             target = None
             if args.task_id:
                 target = task_service.get_task(db, args.task_id)
+            elif args.query == "__latest__":
+                target = task_service.get_latest_task(db)
+                if target is None:
+                    return {
+                        "summary": "You don't have any tasks yet.",
+                        "data": {"action": "list", "tasks": []},
+                    }
             elif args.query:
-                target = task_service.find_task_by_query(db, args.query)
+                matches = task_service.find_matching_tasks_by_query(db, args.query)
+                if len(matches) > 1:
+                    return {
+                        "summary": f"Found {len(matches)} tasks matching '{args.query}'. Please pick which task you mean.",
+                        "data": {
+                            "action": "disambiguate",
+                            "requested_action": args.action,
+                            "matches": [task_service.serialize_task(t) for t in matches],
+                        },
+                    }
+                target = matches[0] if matches else None
 
             if target is None:
+                # For vague delete requests like "delete task", list real DB tasks instead of refusing harshly
+                if args.action == "delete":
+                    all_tasks, _, _ = task_service.list_tasks(db)
+                    if not all_tasks:
+                        return {
+                            "summary": "You don't have any tasks to delete yet.",
+                            "data": {"action": "list", "tasks": []},
+                        }
+                    return {
+                        "summary": "Here are your current tasks. Which one would you like to delete?",
+                        "data": {
+                            "action": "disambiguate",
+                            "requested_action": "delete",
+                            "tasks": [task_service.serialize_task(t) for t in all_tasks],
+                        },
+                    }
                 raise AppError(
-                    "Could not find a matching task. Please specify the task title or ID.",
+                    "Could not find a matching task. Please specify the task title or select from your task list.",
                     status_code=404,
                     code="task_not_found",
                 )
@@ -211,14 +246,18 @@ async def _handle_task(args: TaskToolArgs) -> dict[str, Any]:
                 }
 
             if args.action == "update":
-                parsed_due = date.fromisoformat(args.due_date) if args.due_date else None
-                update_payload = TaskUpdate(
-                    title=args.title,
-                    description=args.description,
-                    priority=TaskPriority(args.priority) if args.priority else None,
-                    status=TaskStatus(args.status) if args.status else None,
-                    due_date=parsed_due,
-                )
+                update_fields: dict[str, Any] = {}
+                if args.title is not None:
+                    update_fields["title"] = args.title
+                if args.description is not None:
+                    update_fields["description"] = args.description
+                if args.priority is not None:
+                    update_fields["priority"] = TaskPriority(args.priority)
+                if args.status is not None:
+                    update_fields["status"] = TaskStatus(args.status)
+                if args.due_date is not None:
+                    update_fields["due_date"] = date.fromisoformat(args.due_date)
+                update_payload = TaskUpdate(**update_fields)
                 updated = task_service.update_task(db, target.id, update_payload)
                 return {
                     "summary": f"Updated task '{updated.title}'.",
@@ -281,9 +320,12 @@ async def _handle_document_mgmt(_args: DocumentMgmtToolArgs) -> dict[str, Any]:
                     "documents": [
                         {
                             "id": d.id,
-                            "filename": d.filename,
+                            "filename": d.document_name or d.filename,
                             "file_type": d.file_type,
-                            "chunk_count": d.chunk_count,
+                            "status": d.status,
+                            "total_pages": d.total_pages or 0,
+                            "latest_version_id": d.latest_version_id,
+                            "latest_version_number": d.latest_version_number or 1,
                             "processing_method": d.processing_method or "text",
                             "ocr_pages": d.ocr_pages or 0,
                         }
@@ -296,7 +338,12 @@ async def _handle_document_mgmt(_args: DocumentMgmtToolArgs) -> dict[str, Any]:
 
 
 async def dispatch_mcp_tool(tool_name: str, arguments: dict[str, Any]) -> dict[str, Any]:
-    """Validate arguments and execute the requested modular MCP tool."""
+    """Validate arguments (schema + security guard) and execute the requested modular MCP tool."""
+    from app.services.security_guard import validate_tool_arguments_safe
+
+    is_safe, safety_err = validate_tool_arguments_safe(tool_name, arguments)
+    if not is_safe:
+        raise ValueError(safety_err or "Unsafe tool arguments blocked.")
     validated = validate_tool_args(tool_name, arguments)
 
     if tool_name == "weather_lookup":

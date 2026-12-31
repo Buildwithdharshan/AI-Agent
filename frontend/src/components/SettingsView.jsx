@@ -5,20 +5,25 @@ import {
   Calculator,
   CalendarClock,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   CloudSun,
   FileText,
   ListTodo,
   MessageSquare,
   Moon,
   RefreshCw,
+  Shield,
   Sun,
 } from 'lucide-react';
+import { api } from '../lib/api';
+import { LLMTestingView } from './LLMTestingView';
 
 const CAPABILITIES = [
-  { title: 'General Chat', desc: 'Ask everyday questions and get clear, helpful answers.', icon: MessageSquare },
-  { title: 'Document Reading', desc: 'Upload files and ask questions with page references.', icon: BookOpen },
-  { title: 'My Tasks', desc: 'Organize priorities, due dates, and daily summaries.', icon: ListTodo },
-  { title: 'Weather Updates', desc: 'Check live conditions and weekly forecasts for any city.', icon: CloudSun },
+  { title: 'Unified Chat', desc: 'Ask everyday questions, run tools, and query documents in one chat.', icon: MessageSquare },
+  { title: 'Versioned Documents', desc: 'Keep V1, V2, V3 and compare changes without losing history.', icon: BookOpen },
+  { title: 'Smart Tasks', desc: 'Create, update, prioritize, and complete tasks in natural language.', icon: ListTodo },
+  { title: 'Live Weather', desc: 'Check live conditions and weekly forecasts for any city.', icon: CloudSun },
   { title: 'Quick Math', desc: 'Solve everyday calculations accurately.', icon: Calculator },
   { title: 'Date & Time', desc: 'Check the current date, day, and time anytime.', icon: CalendarClock },
 ];
@@ -34,6 +39,9 @@ export function SettingsView({
   onOpenDocuments,
 }) {
   const [refreshing, setRefreshing] = useState(false);
+  const [showDiagnostics, setShowDiagnostics] = useState(false);
+  const [publicSettings, setPublicSettings] = useState(null);
+  const [securityEvents, setSecurityEvents] = useState([]);
   const [notificationsEnabled, setNotificationsEnabled] = useState(() => {
     try {
       return localStorage.getItem('assistant_reminders') !== 'false';
@@ -54,10 +62,29 @@ export function SettingsView({
     });
   };
 
+  const handleToggleDiagnostics = async () => {
+    const next = !showDiagnostics;
+    setShowDiagnostics(next);
+    if (next) {
+      try {
+        const [s, ev] = await Promise.all([api.getSettings(), api.listSecurityEvents(20)]);
+        setPublicSettings(s);
+        setSecurityEvents(ev || []);
+      } catch {
+        // ignore
+      }
+    }
+  };
+
   const handleRefresh = async () => {
     setRefreshing(true);
     try {
       await onRefreshHealth?.();
+      if (showDiagnostics) {
+        const [s, ev] = await Promise.all([api.getSettings(), api.listSecurityEvents(20)]);
+        setPublicSettings(s);
+        setSecurityEvents(ev || []);
+      }
     } finally {
       setRefreshing(false);
     }
@@ -109,7 +136,6 @@ export function SettingsView({
 
       {/* Appearance & Preferences */}
       <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 divide-y divide-slate-200 dark:divide-slate-800">
-        {/* Theme */}
         <div className="flex items-center justify-between gap-4 p-5">
           <div className="flex items-center gap-3">
             <div className="rounded-xl bg-slate-100 dark:bg-slate-800 p-2 text-indigo-600 dark:text-indigo-400">
@@ -130,16 +156,15 @@ export function SettingsView({
           </button>
         </div>
 
-        {/* Chat Preferences */}
         <div className="flex items-center justify-between gap-4 p-5">
           <div className="flex items-center gap-3">
             <div className="rounded-xl bg-slate-100 dark:bg-slate-800 p-2 text-indigo-600 dark:text-indigo-400">
               <MessageSquare className="h-4 w-4" />
             </div>
             <div>
-              <div className="text-sm font-semibold text-slate-900 dark:text-white">Chat Preferences</div>
+              <div className="text-sm font-semibold text-slate-900 dark:text-white">Automatic Document Search</div>
               <div className="text-xs text-slate-500 dark:text-slate-400">
-                Automatically look up your uploaded documents when helpful.
+                Look up your uploaded documents automatically when helpful.
               </div>
             </div>
           </div>
@@ -159,7 +184,6 @@ export function SettingsView({
           </button>
         </div>
 
-        {/* Notification Preferences */}
         <div className="flex items-center justify-between gap-4 p-5">
           <div className="flex items-center gap-3">
             <div className="rounded-xl bg-slate-100 dark:bg-slate-800 p-2 text-indigo-600 dark:text-indigo-400">
@@ -168,7 +192,7 @@ export function SettingsView({
             <div>
               <div className="text-sm font-semibold text-slate-900 dark:text-white">Task Reminders</div>
               <div className="text-xs text-slate-500 dark:text-slate-400">
-                Highlight upcoming and overdue tasks on your Home screen.
+                Track upcoming and overdue tasks in your workspace.
               </div>
             </div>
           </div>
@@ -188,14 +212,13 @@ export function SettingsView({
           </button>
         </div>
 
-        {/* Document Management */}
         <div className="flex items-center justify-between gap-4 p-5">
           <div className="flex items-center gap-3">
             <div className="rounded-xl bg-slate-100 dark:bg-slate-800 p-2 text-indigo-600 dark:text-indigo-400">
               <FileText className="h-4 w-4" />
             </div>
             <div>
-              <div className="text-sm font-semibold text-slate-900 dark:text-white">Document Management</div>
+              <div className="text-sm font-semibold text-slate-900 dark:text-white">Document Library</div>
               <div className="text-xs text-slate-500 dark:text-slate-400">
                 You have {documentCount} saved document{documentCount === 1 ? '' : 's'}.
               </div>
@@ -225,6 +248,71 @@ export function SettingsView({
             </div>
           ))}
         </div>
+      </div>
+
+      {/* Optional Developer Diagnostics (Collapsed by default so ordinary users stay clutter-free) */}
+      <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-hidden">
+        <button
+          onClick={handleToggleDiagnostics}
+          className="flex w-full items-center justify-between px-5 py-3.5 text-xs font-semibold text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800/40 transition"
+        >
+          <span className="inline-flex items-center gap-2">
+            <Shield className="h-4 w-4 text-slate-400" />
+            Developer Diagnostics (Optional)
+          </span>
+          {showDiagnostics ? <ChevronUp className="h-4 w-4" /> : <ChevronDown className="h-4 w-4" />}
+        </button>
+
+        {showDiagnostics && (
+          <div className="border-t border-slate-200 dark:border-slate-800 p-5 space-y-4 text-xs">
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+              <div className="rounded-xl bg-slate-50 dark:bg-slate-950 p-3">
+                <div className="text-[10px] text-slate-400 uppercase">LLM Model</div>
+                <div className="mt-1 font-mono font-semibold">{health?.ollama?.configured_model || '—'}</div>
+              </div>
+              <div className="rounded-xl bg-slate-50 dark:bg-slate-950 p-3">
+                <div className="text-[10px] text-slate-400 uppercase">Database</div>
+                <div className="mt-1 font-mono font-semibold">
+                  {health?.database?.dialect || '—'} {health?.database?.connected ? 'OK' : 'DOWN'}
+                </div>
+              </div>
+              <div className="rounded-xl bg-slate-50 dark:bg-slate-950 p-3">
+                <div className="text-[10px] text-slate-400 uppercase">pgvector</div>
+                <div className="mt-1 font-mono font-semibold">
+                  {health?.database?.pgvector_installed ? 'Installed' : 'Fallback'}
+                </div>
+              </div>
+              <div className="rounded-xl bg-slate-50 dark:bg-slate-950 p-3">
+                <div className="text-[10px] text-slate-400 uppercase">OCR Ready</div>
+                <div className="mt-1 font-mono font-semibold">
+                  {publicSettings?.features?.ocr?.ocr_ready ? 'Yes' : 'No'}
+                </div>
+              </div>
+            </div>
+
+            <div>
+              <div className="text-[11px] font-semibold text-slate-500 uppercase mb-2">
+                Recent Security Guard Events ({securityEvents.length})
+              </div>
+              {securityEvents.length === 0 ? (
+                <p className="text-slate-400">No security events recorded.</p>
+              ) : (
+                <div className="rounded-xl border border-slate-200 dark:border-slate-800 divide-y divide-slate-200 dark:divide-slate-800 max-h-48 overflow-y-auto">
+                  {securityEvents.map((ev) => (
+                    <div key={ev.id} className="flex items-center justify-between gap-2 px-3 py-2 text-[11px]">
+                      <span className="font-mono font-medium">{ev.event_type}</span>
+                      <span className="text-slate-400">{ev.source} · {ev.action_taken}</span>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            <div className="border-t border-slate-200 dark:border-slate-800 pt-4">
+              <LLMTestingView />
+            </div>
+          </div>
+        )}
       </div>
     </div>
   );

@@ -9,11 +9,18 @@ from pydantic import BaseModel, ConfigDict, Field
 class SourceReference(BaseModel):
     document_id: str
     filename: str
+    version_id: str | None = None
+    version_number: int = 1
+    version_label: str = "V1"
     chunk_id: str
     chunk_index: int
     page_number: int | None = None
+    section_title: str | None = None
     score: float
+    match_label: str = "Moderate source match"
+    reliability_note: str = ""
     excerpt: str
+    snippet: str = ""
 
 
 class ToolExecutionSummary(BaseModel):
@@ -33,6 +40,8 @@ class ChatRequest(BaseModel):
     chat_type: Literal["general", "rag"] = "general"
     use_rag: bool = True
     document_ids: list[str] | None = None
+    selected_document_id: str | None = None
+    selected_version_id: str | None = None
     confirm_action: bool = False
 
 
@@ -40,11 +49,15 @@ class ConversationCreate(BaseModel):
     title: str | None = Field(default=None, max_length=200)
     chat_type: Literal["general", "rag"] = "general"
     document_ids: list[str] | None = None
+    selected_document_id: str | None = None
+    selected_version_id: str | None = None
 
 
 class ConversationUpdate(BaseModel):
-    title: str = Field(..., min_length=1, max_length=200)
+    title: str | None = Field(default=None, min_length=1, max_length=200)
     document_ids: list[str] | None = None
+    selected_document_id: str | None = None
+    selected_version_id: str | None = None
 
 
 class MessageOut(BaseModel):
@@ -69,6 +82,8 @@ class ConversationOut(BaseModel):
     title: str
     chat_type: str = "general"
     document_ids_json: list[str] | None = None
+    selected_document_id: str | None = None
+    selected_version_id: str | None = None
     created_at: datetime
     updated_at: datetime
     message_count: int = 0

@@ -32,6 +32,8 @@ export function useChatStream({ onConversationUpdated }) {
       chatType = 'general',
       useRag = true,
       documentIds = null,
+      selectedDocumentId = null,
+      selectedVersionId = null,
       confirmAction = false,
     }) => {
       const trimmed = text.trim();
@@ -39,7 +41,7 @@ export function useChatStream({ onConversationUpdated }) {
 
       setError(null);
       setIsStreaming(true);
-      setStatusMessage(chatType === 'rag' ? 'Finding information in your documents...' : 'Thinking...');
+      setStatusMessage('Thinking...');
       setActiveTools([]);
 
       const userMsg = {
@@ -75,6 +77,8 @@ export function useChatStream({ onConversationUpdated }) {
           chatType,
           useRag,
           documentIds,
+          selectedDocumentId,
+          selectedVersionId,
           confirmAction,
           signal: controller.signal,
           onEvent: (evt) => {
@@ -104,9 +108,9 @@ export function useChatStream({ onConversationUpdated }) {
                 calculator: 'Calculating...',
                 task_management: 'Updating your tasks...',
                 datetime_info: 'Checking date & time...',
-                document_retrieval: 'Finding information in your documents...',
+                document_retrieval: 'Checking your selected document...',
                 chat_history: 'Updating chat history...',
-                document_management: 'Checking your documents...',
+                document_management: 'Loading your documents...',
               };
               setStatusMessage(FRIENDLY_LABELS[data.tool_name] || 'Working on it...');
               setActiveTools((prev) => [

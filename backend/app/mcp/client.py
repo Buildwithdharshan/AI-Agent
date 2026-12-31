@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -58,9 +59,11 @@ class MCPClient:
     async def call_tool(self, tool_name: str, arguments: dict[str, Any]) -> ToolExecutionSummary:
         """Invoke an MCP tool with validated arguments and return a consistent execution summary."""
         start = time.perf_counter()
-        # Always run document_retrieval in-process so it reuses the warm loaded
-        # all-MiniLM-L6-v2 model instead of cold-starting PyTorch inside a stdio subprocess.
-        effective_transport = "inprocess" if tool_name == "document_retrieval" else self.transport
+        # Run document_retrieval and weather_lookup in-process so they reuse warm
+        # embedding models and geocoding/weather TTL caches without subprocess startup overhead.
+        effective_transport = (
+            "inprocess" if tool_name in ("document_retrieval", "weather_lookup") else self.transport
+        )
         used_transport = f"mcp:{effective_transport}"
 
         if effective_transport == "stdio":
@@ -107,17 +110,10 @@ class MCPClient:
                     transport=used_transport,
                 )
             except Exception as exc:
-                duration_ms = round((time.perf_counter() - start) * 1000, 2)
-                logger.warning("MCP stdio call failed for %s: %s", tool_name, exc)
-                return ToolExecutionSummary(
-                    tool_name=tool_name,
-                    arguments=arguments,
-                    success=False,
-                    summary=f"MCP stdio error: {exc}",
-                    error=str(exc),
-                    duration_ms=duration_ms,
-                    transport=used_transport,
-                )
+                err_detail = f"{type(exc).__name__}: {exc}".strip(": ")
+                logger.warning("MCP stdio call failed for %s (%s); falling back to in-process MCP dispatch.", tool_name, err_detail)
+                # Fall through cleanly to the exact same validated in-process MCP dispatcher
+                used_transport = "mcp:inprocess"
 
         # In-process MCP dispatch (uses the exact same validation & handlers as stdio server)
         try:
@@ -170,7 +166,12 @@ class MCPClient:
             )
 
     async def _send_stdio_request(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
-        """Run an isolated JSON-RPC 2.0 handshake + single request against app.mcp.server."""
+        """Run an isolated JSON-RPC 2.0 handshake + single request against app.mcp.server.
+
+        Uses subprocess.run inside asyncio.to_thread so it works reliably on Windows
+        even when uvicorn --reload runs under SelectorEventLoop (where
+        asyncio.create_subprocess_exec raises NotImplementedError).
+        """
         async with self._lock:
             init_msg = {
                 "jsonrpc": "2.0",
@@ -200,25 +201,27 @@ class MCPClient:
                 + "\n"
             ).encode("utf-8")
 
-            proc = await asyncio.create_subprocess_exec(
-                sys.executable,
-                "-m",
-                "app.mcp.server",
-                stdin=asyncio.subprocess.PIPE,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                cwd=str(Path(BACKEND_DIR)),
-            )
-            try:
-                stdout, stderr = await asyncio.wait_for(
-                    proc.communicate(input=stdin_data),
+            def _run_subprocess() -> subprocess.CompletedProcess[bytes]:
+                return subprocess.run(
+                    [sys.executable, "-m", "app.mcp.server"],
+                    input=stdin_data,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
                     timeout=self.settings.mcp_timeout_seconds,
+                    cwd=str(Path(BACKEND_DIR)),
+                    check=False,
                 )
-            except asyncio.TimeoutError:
-                proc.kill()
-                raise TimeoutError(f"MCP server timed out after {self.settings.mcp_timeout_seconds}s")
 
-            lines = [ln.strip() for ln in stdout.decode("utf-8", errors="replace").splitlines() if ln.strip()]
+            try:
+                completed = await asyncio.to_thread(_run_subprocess)
+            except subprocess.TimeoutExpired as exc:
+                raise TimeoutError(f"MCP server timed out after {self.settings.mcp_timeout_seconds}s") from exc
+
+            lines = [
+                ln.strip()
+                for ln in (completed.stdout or b"").decode("utf-8", errors="replace").splitlines()
+                if ln.strip()
+            ]
             for line in reversed(lines):
                 try:
                     payload = json.loads(line)
@@ -227,7 +230,7 @@ class MCPClient:
                 except json.JSONDecodeError:
                     continue
 
-            err_text = stderr.decode("utf-8", errors="replace").strip()
+            err_text = (completed.stderr or b"").decode("utf-8", errors="replace").strip()
             raise RuntimeError(f"No valid MCP response received. stderr: {err_text[:300]}")
 
 

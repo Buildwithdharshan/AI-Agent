@@ -47,12 +47,19 @@ class Settings(BaseSettings):
     embedding_device: str = "cpu"
 
     # RAG pipeline
-    rag_chunk_size: int = Field(default=800, ge=100, le=4000)
+    rag_chunk_size: int = Field(default=900, ge=100, le=4000)
     rag_chunk_overlap: int = Field(default=150, ge=0, le=1000)
-    rag_top_k: int = Field(default=4, ge=1, le=20)
-    rag_similarity_threshold: float = Field(default=0.25, ge=0.0, le=1.0)
+    rag_top_k: int = Field(default=5, ge=1, le=20)
+    rag_similarity_threshold: float = Field(default=0.30, ge=0.0, le=1.0)
+    rag_near_duplicate_threshold: float = Field(default=0.75, ge=0.1, le=1.0)
+    rag_min_quality_score: float = Field(default=0.45, ge=0.0, le=1.0)
+    rag_embedding_cache_size: int = Field(default=256, ge=0, le=4096)
     max_upload_size_mb: int = Field(default=15, ge=1, le=100)
     upload_dir: str = "uploads"
+
+    # Security Guard
+    security_guard_enabled: bool = True
+    security_log_events: bool = True
 
     # Orchestrator
     router_use_llm_fallback: bool = True
@@ -66,7 +73,7 @@ class Settings(BaseSettings):
     # Weather (Open-Meteo)
     open_meteo_geocoding_url: str = "https://geocoding-api.open-meteo.com/v1/search"
     open_meteo_forecast_url: str = "https://api.open-meteo.com/v1/forecast"
-    weather_timeout_seconds: float = Field(default=10.0, ge=3.0, le=60.0)
+    weather_timeout_seconds: float = Field(default=20.0, ge=3.0, le=60.0)
     default_city: str = "Chennai"
 
     # OCR (Tesseract + OpenCV + PyMuPDF)

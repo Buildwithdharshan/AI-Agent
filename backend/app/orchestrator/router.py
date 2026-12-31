@@ -52,7 +52,27 @@ _TASK_WEEKLY_RE = re.compile(
     re.IGNORECASE,
 )
 _TASK_PRIORITY_CHANGE_RE = re.compile(
-    r"^(?:please\s+)?(?:change|set|update)\s+(?:the\s+)?priority\s+of\s+(?:my\s+|the\s+)?(?:task\s+)?[\"']?(.+?)[\"']?\s+to\s+(critical|high|medium|low)\b",
+    r"^(?:please\s+)?(?:change|set|update)\s+(?:the\s+)?(?:priority\s+of\s+)?(?:my\s+|the\s+)?(?:task\s+)?[\"']?(.+?)[\"']?\s+to\s+(critical|high|medium|low)(?:\s+priority)?$",
+    re.IGNORECASE,
+)
+_TASK_STATUS_CHANGE_RE = re.compile(
+    r"^(?:please\s+)?(?:move|set|mark|change|update)\s+(?:my\s+|the\s+)?(?:task\s+)?[\"']?(.+?)[\"']?\s+(?:to|as)\s+(pending|in\s+progress|in_progress|completed|done|cancelled|canceled)$",
+    re.IGNORECASE,
+)
+_TASK_DUE_MOVE_RE = re.compile(
+    r"^(?:please\s+)?(?:move|reschedule|postpone|set|change)\s+(?:the\s+due\s+date\s+(?:of|for)\s+)?(?:my\s+|the\s+)?(?:task\s+)?[\"']?(.+?)[\"']?\s+(?:due\s+)?(?:to|for|by)\s+(.+)$",
+    re.IGNORECASE,
+)
+_TASK_DELETE_VAGUE_RE = re.compile(
+    r"^(?:please\s+)?(?:delete|remove)\s+(?:my|a|the)\s+task\s*\.?\s*$",
+    re.IGNORECASE,
+)
+_VERSION_COMPARE_RE = re.compile(
+    r"\bcompare\b.*?\b(?:v(?:ersion)?\s*(\d+))\b.*?\b(?:v(?:ersion)?\s*(\d+))\b",
+    re.IGNORECASE,
+)
+_VERSION_MENTION_RE = re.compile(
+    r"\b(?:in|from|according\s+to|of)\s+v(?:ersion)?\s*(\d+)\b|\bv(?:ersion)?\s*(\d+)\b",
     re.IGNORECASE,
 )
 _WEATHER_CITY_PREFIX_RE = re.compile(
@@ -83,7 +103,7 @@ _RAG_EXPLICIT_RE = re.compile(
     re.IGNORECASE,
 )
 _TASK_LIST_RE = re.compile(
-    r"\b(show|list|view|get|what\s+are|check|display)\s+(?:my\s+)?(?:all\s+)?(pending|completed|done|open|finished|all)?\s*(?:tasks?|to-?dos?|reminders?)\b",
+    r"\b(show|list|view|get|what\s+are|check|display)\s+(?:my\s+)?(?:all\s+)?(pending|in[\s_]progress|completed|done|open|finished|cancelled|canceled|all)?\s*(?:tasks?|to-?dos?|reminders?)\b",
     re.IGNORECASE,
 )
 _TASK_CREATE_RE = re.compile(
@@ -91,11 +111,11 @@ _TASK_CREATE_RE = re.compile(
     re.IGNORECASE,
 )
 _TASK_COMPLETE_RE = re.compile(
-    r"^(?:please\s+)?(?:complete|finish|mark\s+(?:as\s+)?done|mark\s+(?:as\s+)?completed|close)\s+(?:the\s+)?(?:task\s+)?[\"']?(.+?)[\"']?(?:\s+as\s+(?:done|completed))?$",
+    r"^(?:please\s+)?(?:complete|finish|mark\s+(?:as\s+)?done|mark\s+(?:as\s+)?completed|close)\s+(?:my\s+|the\s+)?(?:task\s+)?[\"']?(.+?)[\"']?(?:\s+as\s+(?:done|completed))?$",
     re.IGNORECASE,
 )
 _TASK_DELETE_RE = re.compile(
-    r"^(?:please\s+)?(?:delete|remove)\s+(?:the\s+)?task\s+[\"']?(.+?)[\"']?$",
+    r"^(?:please\s+)?(?:delete|remove)\s+(?:my\s+|the\s+)?task\s+[\"']?(.+?)[\"']?$",
     re.IGNORECASE,
 )
 
@@ -288,20 +308,61 @@ def route_deterministic(
         task_handled = True
 
     if not task_handled:
-        t_prio_chg = _TASK_PRIORITY_CHANGE_RE.match(text)
-        if t_prio_chg:
+        t_status_chg = _TASK_STATUS_CHANGE_RE.match(text)
+        if t_status_chg:
+            raw_status = t_status_chg.group(2).lower().replace(" ", "_")
+            status_norm = {"done": "completed", "canceled": "cancelled"}.get(raw_status, raw_status)
+            cleaned_target = re.sub(r"\btask$", "", t_status_chg.group(1).strip(), flags=re.I).strip()
             planned.append(
                 PlannedToolCall(
                     tool_name="task_management",
                     arguments={
                         "action": "update",
-                        "query": t_prio_chg.group(1).strip(),
+                        "query": cleaned_target,
+                        "status": status_norm,
+                    },
+                    reason=f"Detected task status update to '{status_norm}'",
+                )
+            )
+            task_handled = True
+
+    if not task_handled:
+        t_prio_chg = _TASK_PRIORITY_CHANGE_RE.match(text)
+        if t_prio_chg:
+            cleaned_target = re.sub(r"\btask$", "", t_prio_chg.group(1).strip(), flags=re.I).strip()
+            planned.append(
+                PlannedToolCall(
+                    tool_name="task_management",
+                    arguments={
+                        "action": "update",
+                        "query": cleaned_target,
                         "priority": t_prio_chg.group(2).lower(),
                     },
                     reason="Detected task priority change request",
                 )
             )
             task_handled = True
+
+    if not task_handled:
+        t_due_move = _TASK_DUE_MOVE_RE.match(text)
+        if t_due_move:
+            from app.services.task_service import parse_natural_due_date
+
+            parsed_dt = parse_natural_due_date(t_due_move.group(2))
+            if parsed_dt is not None:
+                cleaned_target = re.sub(r"\btask$", "", t_due_move.group(1).strip(), flags=re.I).strip()
+                planned.append(
+                    PlannedToolCall(
+                        tool_name="task_management",
+                        arguments={
+                            "action": "update",
+                            "query": cleaned_target,
+                            "due_date": parsed_dt.isoformat(),
+                        },
+                        reason=f"Detected task due date change to '{parsed_dt.isoformat()}'",
+                    )
+                )
+                task_handled = True
 
     if not task_handled:
         t_prio_list = _TASK_PRIORITY_LIST_RE.search(text)
@@ -315,30 +376,40 @@ def route_deterministic(
             )
             task_handled = True
 
-    if not task_handled:
-        t_delete = _TASK_DELETE_RE.match(text)
-    if t_delete:
-        target_q = t_delete.group(1).strip()
+    if not task_handled and _TASK_DELETE_VAGUE_RE.match(text):
         planned.append(
             PlannedToolCall(
                 tool_name="task_management",
-                arguments={
-                    "action": "delete",
-                    "query": target_q,
-                    "confirm_destructive": confirm_action,
-                },
-                reason=f"Detected task deletion request for '{target_q}'",
+                arguments={"action": "delete", "query": "", "confirm_destructive": False},
+                reason="Vague delete request; showing tasks for selection",
             )
         )
-        if not confirm_action:
-            requires_confirmation = True
-            confirmation_message = f"Are you sure you want to delete the task matching '{target_q}'?"
         task_handled = True
+
+    if not task_handled:
+        t_delete = _TASK_DELETE_RE.match(text)
+        if t_delete:
+            target_q = t_delete.group(1).strip()
+            planned.append(
+                PlannedToolCall(
+                    tool_name="task_management",
+                    arguments={
+                        "action": "delete",
+                        "query": target_q,
+                        "confirm_destructive": confirm_action,
+                    },
+                    reason=f"Detected task deletion request for '{target_q}'",
+                )
+            )
+            if not confirm_action:
+                requires_confirmation = True
+                confirmation_message = f"Are you sure you want to delete the task matching '{target_q}'?"
+            task_handled = True
 
     if not task_handled:
         t_complete = _TASK_COMPLETE_RE.match(text)
         if t_complete:
-            target_q = t_complete.group(1).strip()
+            target_q = re.sub(r"\btask$", "", t_complete.group(1).strip(), flags=re.I).strip()
             planned.append(
                 PlannedToolCall(
                     tool_name="task_management",
@@ -351,12 +422,16 @@ def route_deterministic(
     if not task_handled:
         t_list = _TASK_LIST_RE.search(text)
         if t_list:
-            filter_word = (t_list.group(2) or "").lower()
+            filter_word = (t_list.group(2) or "").lower().replace(" ", "_")
             status_val = None
             if filter_word in {"pending", "open"}:
                 status_val = "pending"
+            elif filter_word in {"in_progress"}:
+                status_val = "in_progress"
             elif filter_word in {"completed", "done", "finished"}:
                 status_val = "completed"
+            elif filter_word in {"cancelled", "canceled"}:
+                status_val = "cancelled"
             args: dict[str, Any] = {"action": "list"}
             if status_val:
                 args["status"] = status_val
@@ -372,7 +447,25 @@ def route_deterministic(
     if not task_handled:
         t_create = _TASK_CREATE_RE.match(text)
         if t_create:
-            fields = parse_natural_task_fields(t_create.group(1))
+            raw_after = t_create.group(1).strip()
+            # Guard: bare "add task" / "create task" / "new task" must NOT create a task named "task"!
+            if raw_after.lower() in {"task", "a task", "new task", "tasks", "todo", "to-do", "reminder", "it", "one", "something"}:
+                return RouteDecision(
+                    intent="clarification",
+                    confidence=0.96,
+                    router_source="deterministic",
+                    confirmation_message="What task would you like to add?",
+                    reasoning="missing_task_title",
+                )
+            fields = parse_natural_task_fields(raw_after)
+            if not fields["title"] or str(fields["title"]).lower() in {"task", "tasks", "todo", "to-do", "reminder"}:
+                return RouteDecision(
+                    intent="clarification",
+                    confidence=0.96,
+                    router_source="deterministic",
+                    confirmation_message="What task would you like to add?",
+                    reasoning="missing_task_title",
+                )
             planned.append(
                 PlannedToolCall(
                     tool_name="task_management",
@@ -388,15 +481,235 @@ def route_deterministic(
             )
             task_handled = True
 
-    # 5. Explicit RAG document query detection
-    if use_rag and has_documents and _RAG_EXPLICIT_RE.search(text):
+    # 4b. Version comparison request (e.g. "Compare HR Policy Version 1 and Version 2")
+    if use_rag and has_documents:
+        cmp_match = _VERSION_COMPARE_RE.search(text)
+        if cmp_match:
+            v_a = int(cmp_match.group(1))
+            v_b = int(cmp_match.group(2))
+            return RouteDecision(
+                intent="version_compare",
+                confidence=0.96,
+                router_source="deterministic",
+                tool_calls=[],
+                reasoning=f"Requested version comparison between V{v_a} and V{v_b}",
+            )
+
+    # 5. Explicit RAG document query detection (with optional explicit version number e.g. "in Version 1")
+    if use_rag and has_documents and (_RAG_EXPLICIT_RE.search(text) or _VERSION_MENTION_RE.search(text)):
+        ver_match = _VERSION_MENTION_RE.search(text)
+        rag_args: dict[str, Any] = {"question": text}
+        if ver_match:
+            vnum = int(ver_match.group(1) or ver_match.group(2))
+            rag_args["version_number"] = vnum
         planned.append(
             PlannedToolCall(
                 tool_name="document_retrieval",
-                arguments={"question": text},
-                reason="Query references uploaded documents",
+                arguments=rag_args,
+                reason="Query references uploaded documents" + (f" (Version {rag_args['version_number']})" if "version_number" in rag_args else ""),
             )
         )
+
+    # Delegate clean intent classification to the centralized Intent Classifier
+    from app.orchestrator.intent_classifier import (
+        INTENT_DOCUMENT_COMPARE,
+        INTENT_DOCUMENT_QA,
+        INTENT_DOCUMENT_UPLOAD,
+        INTENT_DOCUMENT_VERSION_QUERY,
+        INTENT_HELP,
+        INTENT_MODEL_IDENTITY,
+        INTENT_TASK_CREATE,
+        INTENT_TASK_DELETE,
+        INTENT_TASK_LIST,
+        INTENT_TASK_PRIORITY_FILTER,
+        INTENT_TASK_STATUS_UPDATE,
+        INTENT_TASK_UPDATE,
+        INTENT_WEATHER_QUERY,
+        classify_intent,
+    )
+
+    if not planned:
+        ci = classify_intent(text, has_documents=(has_documents and use_rag))
+        if ci.intent == INTENT_MODEL_IDENTITY:
+            return RouteDecision(
+                intent="model_identity",
+                confidence=ci.confidence,
+                router_source="deterministic",
+                reasoning="Model identity question",
+            )
+        if ci.intent == INTENT_HELP:
+            return RouteDecision(
+                intent="clarification",
+                confidence=ci.confidence,
+                router_source="deterministic",
+                confirmation_message=(
+                    "Here's what I can help you with:\n"
+                    "- **Tasks:** Add, list, filter by priority or status, update due dates, mark completed, or delete (with confirmation).\n"
+                    "- **Documents:** Upload PDF, Word, or text files; keep versions (V1, V2, ...); compare versions; ask questions with page references.\n"
+                    "- **Weather:** Check live weather for any city (e.g., \"weather in Chennai\").\n"
+                    "- **Quick Math & Date/Time:** Run safe calculations or check the current time.\n"
+                    "- **General Q&A:** Ask programming, technical, or everyday questions."
+                ),
+                reasoning="Help command",
+            )
+        if ci.intent == INTENT_DOCUMENT_UPLOAD:
+            return RouteDecision(
+                intent="clarification",
+                confidence=ci.confidence,
+                router_source="deterministic",
+                confirmation_message=(
+                    "You can upload a PDF, Word (.docx), or text (.txt) file by clicking the **paperclip icon** next to the message box or opening **Documents** in the sidebar."
+                ),
+                reasoning="Document upload guidance",
+            )
+        if ci.intent == INTENT_TASK_PRIORITY_FILTER:
+            return RouteDecision(
+                intent="task",
+                confidence=ci.confidence,
+                router_source="deterministic",
+                tool_calls=[
+                    PlannedToolCall(
+                        tool_name="task_management",
+                        arguments={"action": "list", "priority": ci.entities["priority"]},
+                        reason=f"Detected {ci.entities['priority']} priority task filter",
+                    )
+                ],
+                reasoning=f"Priority filter: {ci.entities['priority']}",
+            )
+        if ci.intent == INTENT_TASK_LIST:
+            ent = ci.entities
+            args = {"action": ent.get("mode", "list")}
+            if ent.get("status"):
+                args["status"] = ent["status"]
+            return RouteDecision(
+                intent="task",
+                confidence=ci.confidence,
+                router_source="deterministic",
+                tool_calls=[PlannedToolCall(tool_name="task_management", arguments=args, reason="List actual tasks from DB")],
+                reasoning="Task list command",
+            )
+        if ci.intent == INTENT_TASK_DELETE:
+            ent = ci.entities
+            mode = ent.get("mode", "list_all")
+            if mode == "latest":
+                return RouteDecision(
+                    intent="task",
+                    confidence=ci.confidence,
+                    router_source="deterministic",
+                    tool_calls=[PlannedToolCall(tool_name="task_management", arguments={"action": "delete", "query": "__latest__", "confirm_destructive": confirm_action}, reason="Resolve latest task for deletion confirmation")],
+                    reasoning="Delete latest task",
+                )
+            if mode == "list_all":
+                return RouteDecision(
+                    intent="task",
+                    confidence=ci.confidence,
+                    router_source="deterministic",
+                    tool_calls=[PlannedToolCall(tool_name="task_management", arguments={"action": "delete", "query": "", "confirm_destructive": False}, reason="List actual tasks for deletion selection")],
+                    reasoning="Delete task (no target given)",
+                )
+            if mode == "query":
+                q = ent["query"]
+                return RouteDecision(
+                    intent="task",
+                    confidence=ci.confidence,
+                    router_source="deterministic",
+                    tool_calls=[PlannedToolCall(tool_name="task_management", arguments={"action": "delete", "query": q, "confirm_destructive": confirm_action}, reason=f"Delete task matching '{q}'")],
+                    requires_confirmation=not confirm_action,
+                    confirmation_message=f"Are you sure you want to delete the task matching '{q}'?",
+                    reasoning="Delete specific task",
+                )
+        if ci.intent == INTENT_TASK_CREATE:
+            ent = ci.entities
+            if not ent.get("title"):
+                return RouteDecision(
+                    intent="clarification",
+                    confidence=ci.confidence,
+                    router_source="deterministic",
+                    confirmation_message="What task would you like to add?",
+                    reasoning="missing_task_title",
+                )
+            return RouteDecision(
+                intent="task",
+                confidence=ci.confidence,
+                router_source="deterministic",
+                tool_calls=[
+                    PlannedToolCall(
+                        tool_name="task_management",
+                        arguments={
+                            "action": "create",
+                            "title": ent["title"],
+                            "priority": ent.get("priority") or "medium",
+                            "due_date": ent.get("due_date"),
+                            "estimated_minutes": ent.get("estimated_minutes"),
+                        },
+                        reason="Create task in DB",
+                    )
+                ],
+                reasoning="Task create command",
+            )
+        if ci.intent == INTENT_TASK_STATUS_UPDATE:
+            return RouteDecision(
+                intent="task",
+                confidence=ci.confidence,
+                router_source="deterministic",
+                tool_calls=[
+                    PlannedToolCall(
+                        tool_name="task_management",
+                        arguments={
+                            "action": "update",
+                            "query": ci.entities["query"],
+                            "status": ci.entities["status"],
+                        },
+                        reason="Update task status",
+                    )
+                ],
+                reasoning="Task status update",
+            )
+        if ci.intent == INTENT_TASK_UPDATE:
+            uargs: dict[str, Any] = {"action": "update", "query": ci.entities["query"]}
+            if ci.entities.get("priority"):
+                uargs["priority"] = ci.entities["priority"]
+            if ci.entities.get("due_date"):
+                uargs["due_date"] = ci.entities["due_date"]
+            return RouteDecision(
+                intent="task",
+                confidence=ci.confidence,
+                router_source="deterministic",
+                tool_calls=[PlannedToolCall(tool_name="task_management", arguments=uargs, reason="Update task")],
+                reasoning="Task update",
+            )
+        if ci.intent == INTENT_WEATHER_QUERY:
+            city = ci.entities.get("city") or get_settings().default_city
+            return RouteDecision(
+                intent="weather",
+                confidence=ci.confidence,
+                router_source="deterministic",
+                tool_calls=[PlannedToolCall(tool_name="weather_lookup", arguments={"city": city, "forecast_days": ci.entities.get("forecast_days", 5)}, reason="Weather lookup")],
+                reasoning=f"Weather query for {city}",
+            )
+        if ci.intent == INTENT_DOCUMENT_COMPARE and use_rag and has_documents:
+            return RouteDecision(
+                intent="version_compare",
+                confidence=ci.confidence,
+                router_source="deterministic",
+                reasoning="Compare document versions",
+            )
+        if ci.intent == INTENT_DOCUMENT_VERSION_QUERY and use_rag and has_documents:
+            return RouteDecision(
+                intent="rag",
+                confidence=ci.confidence,
+                router_source="deterministic",
+                tool_calls=[PlannedToolCall(tool_name="document_retrieval", arguments={"question": text, "version_number": ci.entities["version_number"]}, reason="Version-specific document QA")],
+                reasoning="Document version query",
+            )
+        if ci.intent == INTENT_DOCUMENT_QA and use_rag and has_documents:
+            return RouteDecision(
+                intent="rag",
+                confidence=ci.confidence,
+                router_source="deterministic",
+                tool_calls=[PlannedToolCall(tool_name="document_retrieval", arguments={"question": text}, reason="Document QA")],
+                reasoning="Document QA",
+            )
 
     if planned:
         max_calls = get_settings().router_max_tool_calls

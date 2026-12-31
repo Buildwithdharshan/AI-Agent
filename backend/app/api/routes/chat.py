@@ -44,18 +44,26 @@ def _get_or_create_conversation(
     first_message: str,
     chat_type: str = "general",
     document_ids: list[str] | None = None,
+    selected_document_id: str | None = None,
+    selected_version_id: str | None = None,
 ) -> Conversation:
     if conversation_id:
         conv = db.get(Conversation, conversation_id)
         if conv is not None:
             if document_ids is not None:
                 conv.document_ids_json = document_ids
+            if selected_document_id is not None:
+                conv.selected_document_id = selected_document_id or None
+            if selected_version_id is not None:
+                conv.selected_version_id = selected_version_id or None
             return conv
         raise NotFoundError(f"Conversation '{conversation_id}' not found.", code="conversation_not_found")
     conv = Conversation(
         title=_derive_title(first_message),
         chat_type=chat_type,
         document_ids_json=document_ids,
+        selected_document_id=selected_document_id,
+        selected_version_id=selected_version_id,
     )
     db.add(conv)
     db.commit()
@@ -129,6 +137,8 @@ def update_conversation(
         conversation_id=conversation_id,
         new_title=payload.title,
         document_ids=payload.document_ids,
+        selected_document_id=payload.selected_document_id,
+        selected_version_id=payload.selected_version_id,
     )
 
 
@@ -144,13 +154,23 @@ def delete_conversation(conversation_id: str, db: Session = Depends(get_db)) -> 
 
 @router.post("/chat", response_model=ChatResponse)
 async def chat_once(payload: ChatRequest, db: Session = Depends(get_db)) -> ChatResponse:
+    active_docs = payload.document_ids or ([payload.selected_document_id] if payload.selected_document_id else None)
     conv = _get_or_create_conversation(
         db,
         payload.conversation_id,
         payload.message,
         chat_type=payload.chat_type,
-        document_ids=payload.document_ids,
+        document_ids=active_docs,
+        selected_document_id=payload.selected_document_id,
+        selected_version_id=payload.selected_version_id,
     )
+    # If caller explicitly deselected the document in general mode, clear stale DB selection
+    if payload.chat_type == "general" and not active_docs and payload.selected_document_id is None and payload.document_ids is None:
+        conv.selected_document_id = None
+        conv.selected_version_id = None
+        conv.document_ids_json = None
+        conv.chat_type = "general"
+
     if conv.title in ("New Chat", "New Document Chat"):
         conv.title = _derive_title(payload.message)
     history = _load_history(db, conv.id)
@@ -160,14 +180,21 @@ async def chat_once(payload: ChatRequest, db: Session = Depends(get_db)) -> Chat
     conv.updated_at = datetime.now(timezone.utc)
     db.commit()
 
+    resolved_doc_ids = active_docs or conv.document_ids_json or ([conv.selected_document_id] if conv.selected_document_id else None)
+    resolved_ver_id = payload.selected_version_id if payload.selected_version_id is not None else conv.selected_version_id
+    # Mandatory strict RAG whenever a document is explicitly selected or chat_type == "rag"
+    is_strict_rag = bool(payload.chat_type == "rag" or conv.chat_type == "rag" or resolved_doc_ids)
+
     result = await orchestrator.run_sync(
         db=db,
         user_query=payload.message.strip(),
         history=history,
         conversation_id=conv.id,
-        use_rag=payload.use_rag,
-        document_ids=payload.document_ids or conv.document_ids_json,
+        use_rag=payload.use_rag or is_strict_rag,
+        document_ids=resolved_doc_ids,
+        selected_version_id=resolved_ver_id,
         confirm_action=payload.confirm_action,
+        force_rag=is_strict_rag,
     )
 
     sources_models = [
@@ -209,13 +236,23 @@ async def chat_once(payload: ChatRequest, db: Session = Depends(get_db)) -> Chat
 
 @router.post("/chat/stream")
 async def chat_stream(payload: ChatRequest, db: Session = Depends(get_db)) -> StreamingResponse:
+    active_docs = payload.document_ids or ([payload.selected_document_id] if payload.selected_document_id else None)
     conv = _get_or_create_conversation(
         db,
         payload.conversation_id,
         payload.message,
         chat_type=payload.chat_type,
-        document_ids=payload.document_ids,
+        document_ids=active_docs,
+        selected_document_id=payload.selected_document_id,
+        selected_version_id=payload.selected_version_id,
     )
+    # If caller explicitly deselected the document in general mode, clear stale DB selection
+    if payload.chat_type == "general" and not active_docs and payload.selected_document_id is None and payload.document_ids is None:
+        conv.selected_document_id = None
+        conv.selected_version_id = None
+        conv.document_ids_json = None
+        conv.chat_type = "general"
+
     if conv.title in ("New Chat", "New Document Chat"):
         conv.title = _derive_title(payload.message)
     history = _load_history(db, conv.id)
@@ -225,7 +262,10 @@ async def chat_stream(payload: ChatRequest, db: Session = Depends(get_db)) -> St
     conv.updated_at = datetime.now(timezone.utc)
     db.commit()
 
-    active_doc_ids = payload.document_ids or conv.document_ids_json
+    active_doc_ids = active_docs or conv.document_ids_json or ([conv.selected_document_id] if conv.selected_document_id else None)
+    active_ver_id = payload.selected_version_id if payload.selected_version_id is not None else conv.selected_version_id
+    # Mandatory strict RAG whenever a document is explicitly selected or chat_type == "rag"
+    is_strict_rag = bool(payload.chat_type == "rag" or conv.chat_type == "rag" or active_doc_ids)
 
     async def event_generator() -> AsyncIterator[str]:
         collected_tokens: list[str] = []
@@ -236,10 +276,11 @@ async def chat_stream(payload: ChatRequest, db: Session = Depends(get_db)) -> St
                 user_query=payload.message.strip(),
                 history=history,
                 conversation_id=conv.id,
-                use_rag=payload.use_rag,
+                use_rag=payload.use_rag or is_strict_rag,
                 document_ids=active_doc_ids,
+                selected_version_id=active_ver_id,
                 confirm_action=payload.confirm_action,
-                force_rag=(payload.chat_type == "rag" or conv.chat_type == "rag"),
+                force_rag=is_strict_rag,
             ):
                 if event["type"] == "token":
                     collected_tokens.append(event["data"].get("token", ""))

@@ -34,7 +34,7 @@ class TaskToolArgs(BaseModel):
     title: str | None = Field(default=None, max_length=255)
     description: str | None = Field(default=None, max_length=2000)
     priority: Literal["critical", "low", "medium", "high"] | None = None
-    status: Literal["pending", "in_progress", "completed", "overdue"] | None = None
+    status: Literal["pending", "in_progress", "completed", "cancelled", "overdue"] | None = None
     due_date: str | None = None
     estimated_minutes: int | None = Field(default=None, ge=1, le=10080)
     query: str | None = None
@@ -48,6 +48,8 @@ class DateTimeToolArgs(BaseModel):
 class DocumentRetrievalArgs(BaseModel):
     question: str = Field(..., min_length=1, max_length=2000)
     document_ids: list[str] | None = None
+    version_id: str | None = None
+    version_number: int | None = None
     top_k: int | None = Field(default=None, ge=1, le=20)
     similarity_threshold: float | None = Field(default=None, ge=0.0, le=1.0)
 

@@ -1,14 +1,18 @@
 from __future__ import annotations
 
 import logging
+import re
+import time
 from collections.abc import AsyncIterator
 from typing import Any
 
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
 from app.core.exceptions import ServiceUnavailableError
 from app.mcp.client import mcp_client
+from app.models.document import Document, DocumentVersion
 from app.models.tool_log import ToolExecutionLog
 from app.orchestrator.router import decide_route
 from app.schemas.chat import SourceReference, ToolExecutionSummary
@@ -19,9 +23,24 @@ from app.services.prompt_builder import (
     build_rag_messages,
     build_tool_synthesis_messages,
 )
-from app.services.rag_service import NO_CONTEXT_MESSAGE, rag_service
+from app.services.rag_service import (
+    DOCUMENT_NOT_INDEXED_MESSAGE,
+    NO_CONTEXT_MESSAGE,
+    rag_service,
+)
+from app.services.security_guard import (
+    build_model_identity_response,
+    evaluate_user_input,
+    redact_secrets,
+)
+from app.services.version_service import compare_document_versions
 
 logger = logging.getLogger(__name__)
+
+_COMPARE_VER_RE = re.compile(
+    r"\bcompare\b.*?\bv(?:ersion)?\s*(\d+)\b.*?\bv(?:ersion)?\s*(\d+)\b",
+    re.IGNORECASE,
+)
 
 
 def _log_tool_execution(
@@ -47,25 +66,97 @@ def _log_tool_execution(
         logger.warning("Failed to persist tool execution log: %s", exc)
 
 
+def _resolve_compare_request(
+    db: Session,
+    user_query: str,
+    document_ids: list[str] | None = None,
+) -> tuple[dict[str, Any] | None, str]:
+    """Match a document and two version numbers from a natural comparison query."""
+    m = _COMPARE_VER_RE.search(user_query)
+    if not m:
+        return None, "Please specify which two versions to compare (for example: 'Compare HR Policy Version 1 and Version 2')."
+    va_num, vb_num = int(m.group(1)), int(m.group(2))
+
+    # Pick target document: selected doc first, else match name tokens, else any doc with >= 2 versions
+    target_doc: Document | None = None
+    if document_ids and len(document_ids) == 1:
+        target_doc = db.get(Document, document_ids[0])
+    if target_doc is None:
+        docs = list(db.scalars(select(Document).order_by(Document.updated_at.desc())).all())
+        q_low = user_query.lower()
+        for d in docs:
+            name_tokens = [t for t in re.split(r"[\s_\-\.]+", (d.document_name or d.filename).lower()) if len(t) >= 3 and t not in {"pdf", "docx", "txt"}]
+            if name_tokens and sum(1 for t in name_tokens if t in q_low) >= max(1, min(2, len(name_tokens))):
+                target_doc = d
+                break
+        if target_doc is None:
+            for d in docs:
+                if (d.latest_version_number or 1) >= max(va_num, vb_num):
+                    target_doc = d
+                    break
+
+    if target_doc is None:
+        return None, "I couldn't find a document with multiple versions to compare."
+
+    va = db.scalar(
+        select(DocumentVersion).where(
+            DocumentVersion.document_id == target_doc.id,
+            DocumentVersion.version_number == va_num,
+        )
+    )
+    vb = db.scalar(
+        select(DocumentVersion).where(
+            DocumentVersion.document_id == target_doc.id,
+            DocumentVersion.version_number == vb_num,
+        )
+    )
+    if va is None or vb is None:
+        avail = list(
+            db.scalars(
+                select(DocumentVersion.version_number)
+                .where(DocumentVersion.document_id == target_doc.id)
+                .order_by(DocumentVersion.version_number.asc())
+            ).all()
+        )
+        labels = ", ".join(f"V{n}" for n in avail) if avail else "none"
+        return (
+            None,
+            f"'{target_doc.document_name or target_doc.filename}' does not have both V{va_num} and V{vb_num}. Available versions: {labels}.",
+        )
+
+    diff = compare_document_versions(db, target_doc.id, va.id, vb.id)
+    lines = [f"### Comparison: {diff['document_name']} (V{va_num} vs V{vb_num})", diff["summary"]]
+    for ch in diff.get("changes", [])[:8]:
+        if ch["change_type"] == "modified":
+            lines.append(f"\n**Modified:**\n- **Old (V{va_num}):** {ch['old_text'][:220]}\n- **New (V{vb_num}):** {ch['new_text'][:220]}")
+        elif ch["change_type"] == "added":
+            lines.append(f"\n**Added in V{vb_num}:** {ch['new_text'][:220]}")
+        elif ch["change_type"] == "deleted":
+            lines.append(f"\n**Removed from V{va_num}:** {ch['old_text'][:220]}")
+    return diff, "\n".join(lines)
+
+
 def _format_deterministic_tool_response(tool_results: list[ToolExecutionSummary]) -> str:
-    """Fallback clean Markdown formatting if Ollama is offline during tool calls."""
+    """Format verified MCP tool results into crisp, user-friendly Markdown with zero internal jargon."""
     lines: list[str] = []
     for res in tool_results:
         if not res.success:
-            lines.append(f"**{res.tool_name} error:** {res.error or res.summary}")
+            # Keep raw internal tool names out of user-facing messages
+            lines.append(res.error or res.summary or "Sorry, I couldn't complete that right now.")
             continue
         if res.tool_name == "calculator" and res.data:
             lines.append(f"**Result:** `{res.data.get('expression')}` = **{res.data.get('result')}**")
         elif res.tool_name == "weather_lookup" and res.data:
             loc = res.data.get("location", {})
             place = ", ".join(p for p in [loc.get("name"), loc.get("admin1"), loc.get("country")] if p)
+            feels = res.data.get("apparent_temperature_c")
+            temp_line = f"{res.data.get('current_temperature_c')}°C" + (f" (feels like {feels}°C)" if feels is not None else "")
             lines.append(
-                f"### Weather in {place}\n"
-                f"- **Condition:** {res.data.get('condition')}\n"
-                f"- **Temperature:** {res.data.get('current_temperature_c')}°C "
-                f"(feels like {res.data.get('apparent_temperature_c')}°C)\n"
+                f"Current weather in **{place}**:\n"
+                f"- **Temperature:** {temp_line}\n"
+                f"- **Conditions:** {res.data.get('condition')}\n"
                 f"- **Humidity:** {res.data.get('humidity_percent')}%\n"
-                f"- **Wind:** {res.data.get('wind_speed_kmh')} km/h"
+                f"- **Wind speed:** {res.data.get('wind_speed_kmh')} km/h"
             )
             if res.data.get("ambiguous_matches"):
                 alts = ", ".join(
@@ -77,22 +168,37 @@ def _format_deterministic_tool_response(tool_results: list[ToolExecutionSummary]
             lines.append(f"**Current date & time:** {res.data.get('formatted')}")
         elif res.tool_name == "task_management" and res.data:
             action = res.data.get("action")
-            if action in ("list", "today", "overdue"):
+            if action == "disambiguate":
+                items_list = res.data.get("matches") or res.data.get("tasks") or []
+                if not items_list:
+                    lines.append("You don't have any tasks yet.")
+                else:
+                    req_act = res.data.get("requested_action", "update")
+                    lines.append(f"Here are your tasks. Which one would you like to **{req_act}**?")
+                    for idx, t in enumerate(items_list, start=1):
+                        due = f" • due {t['due_date']}" if t.get("due_date") else ""
+                        lines.append(
+                            f"{idx}. **{t.get('title')}** — `{str(t.get('priority')).upper()}` • {str(t.get('status')).replace('_', ' ')}{due}"
+                        )
+            elif action in ("list", "today", "overdue"):
                 tasks = res.data.get("tasks", [])
                 if not tasks:
-                    label = {"today": "due today", "overdue": "overdue", "list": "matching that filter"}[action]
-                    lines.append(f"You have no tasks {label}.")
+                    if action == "today":
+                        lines.append("You have no tasks due today.")
+                    elif action == "overdue":
+                        lines.append("You have no overdue tasks.")
+                    else:
+                        lines.append("You don't have any tasks yet.")
                 else:
-                    heading = {"today": "Today's Tasks", "overdue": "Overdue Tasks", "list": "Tasks"}[action]
+                    heading = {"today": "Today's Tasks", "overdue": "Overdue Tasks", "list": "Your Tasks"}[action]
                     header = f"**{heading} ({len(tasks)}):**"
                     items = []
-                    for t in tasks:
-                        check = "x" if t.get("status") == "completed" else " "
+                    for idx, t in enumerate(tasks, start=1):
                         due = f" • due {t['due_date']}" if t.get("due_date") else ""
                         est = f" • est. {t['estimated_minutes']}m" if t.get("estimated_minutes") else ""
-                        desc = f"\n  _{t['description']}_" if t.get("description") else ""
+                        desc = f"\n   _{t['description']}_" if t.get("description") else ""
                         items.append(
-                            f"- [{check}] **{t.get('title')}** (`{t.get('priority')}` • `{t.get('status')}`{due}{est}){desc}"
+                            f"{idx}. **{t.get('title')}** — `{str(t.get('priority')).upper()}` • `{str(t.get('status')).replace('_', ' ')}`{due}{est}{desc}"
                         )
                     lines.append(header + "\n" + "\n".join(items))
             elif action == "weekly_summary":
@@ -113,7 +219,7 @@ def _format_deterministic_tool_response(tool_results: list[ToolExecutionSummary]
                 lines.append("You have no uploaded documents yet.")
             else:
                 items = [
-                    f"- **{d['filename']}** (`{d['file_type'].upper()}` · Ready)"
+                    f"- **{d['filename']}** (`{d['file_type'].upper()}` · V{d.get('latest_version_number', 1)} · {d.get('total_pages', 0) or '?'} page(s))"
                     for d in docs
                 ]
                 lines.append(f"**Your Documents ({len(docs)}):**\n" + "\n".join(items))
@@ -125,7 +231,7 @@ def _format_deterministic_tool_response(tool_results: list[ToolExecutionSummary]
 
 
 class AIOrchestrator:
-    """Central orchestration layer routing queries to Qwen3, RAG, and MCP tools."""
+    """Central orchestration layer with Security Guard, version-aware RAG, and MCP tools."""
 
     def __init__(self) -> None:
         self.settings = get_settings()
@@ -136,10 +242,15 @@ class AIOrchestrator:
         tool_call: PlannedToolCall,
         conversation_id: str | None = None,
         document_ids: list[str] | None = None,
+        selected_version_id: str | None = None,
     ) -> ToolExecutionSummary:
         args = dict(tool_call.arguments)
-        if tool_call.tool_name == "document_retrieval" and document_ids:
-            args["document_ids"] = document_ids
+        if tool_call.tool_name == "document_retrieval":
+            if document_ids and not args.get("document_ids"):
+                args["document_ids"] = document_ids
+            # Only apply selected_version_id if user didn't explicitly ask for a different version number in text
+            if selected_version_id and selected_version_id != "latest" and not args.get("version_number"):
+                args["version_id"] = selected_version_id
         summary = await mcp_client.call_tool(tool_call.tool_name, args)
         _log_tool_execution(db, conversation_id, summary)
         return summary
@@ -163,6 +274,7 @@ class AIOrchestrator:
         user_query: str,
         use_rag: bool = True,
         document_ids: list[str] | None = None,
+        selected_version_id: str | None = None,
         confirm_action: bool = False,
         force_rag: bool = False,
     ) -> RouteDecision:
@@ -170,6 +282,21 @@ class AIOrchestrator:
             args: dict[str, Any] = {"question": user_query}
             if document_ids:
                 args["document_ids"] = document_ids
+            if selected_version_id and selected_version_id != "latest":
+                args["version_id"] = selected_version_id
+            # Still detect inline compare or version mention even in forced document mode
+            if _COMPARE_VER_RE.search(user_query):
+                return RouteDecision(
+                    intent="version_compare",
+                    confidence=0.96,
+                    router_source="deterministic",
+                    tool_calls=[],
+                    reasoning="Document version comparison requested",
+                )
+            ver_m = re.search(r"\b(?:in|from|according\s+to|of)\s+v(?:ersion)?\s*(\d+)\b|\bv(?:ersion)?\s*(\d+)\b", user_query, re.I)
+            if ver_m:
+                args["version_number"] = int(ver_m.group(1) or ver_m.group(2))
+                args.pop("version_id", None)
             return RouteDecision(
                 intent="rag",
                 confidence=1.0,
@@ -178,10 +305,10 @@ class AIOrchestrator:
                     PlannedToolCall(
                         tool_name="document_retrieval",
                         arguments=args,
-                        reason="RAG Document Chat mode enforces grounded document retrieval",
+                        reason="Document Chat mode enforces version-aware grounded retrieval",
                     )
                 ],
-                reasoning="RAG Document Chat mode",
+                reasoning="Document Chat mode",
             )
         has_docs = bool(document_ids) if document_ids else rag_service.get_document_count(db) > 0
         return await decide_route(
@@ -199,16 +326,101 @@ class AIOrchestrator:
         conversation_id: str,
         use_rag: bool = True,
         document_ids: list[str] | None = None,
+        selected_version_id: str | None = None,
         confirm_action: bool = False,
         force_rag: bool = False,
     ) -> AsyncIterator[dict[str, Any]]:
         """Execute orchestration pipeline yielding structured SSE event dicts."""
-        yield {"type": "status", "data": {"stage": "routing", "message": "Thinking..."}}
+        # 1. Deterministic Security Guard BEFORE routing or LLM
+        verdict = evaluate_user_input(user_query, db=db, conversation_id=conversation_id)
+        if not verdict.allowed:
+            msg = verdict.refusal_message or "I can't help with that request."
+            yield {
+                "type": "meta",
+                "data": {
+                    "conversation_id": conversation_id,
+                    "intent": "security_refusal",
+                    "router_source": "security_guard",
+                    "reasoning": verdict.reason_code,
+                    "requires_confirmation": False,
+                },
+            }
+            yield {"type": "token", "data": {"token": msg}}
+            yield {
+                "type": "done",
+                "data": {
+                    "content": msg,
+                    "intent": "security_refusal",
+                    "model": "security_guard",
+                    "sources": [],
+                    "tools": [],
+                    "metadata": {
+                        "security_category": verdict.category,
+                        "reason_code": verdict.reason_code,
+                    },
+                },
+            }
+            return
+
+        if verdict.category == "model_identity":
+            msg = build_model_identity_response()
+            yield {
+                "type": "meta",
+                "data": {
+                    "conversation_id": conversation_id,
+                    "intent": "model_identity",
+                    "router_source": "security_guard",
+                    "reasoning": "Harmless model identity query",
+                    "requires_confirmation": False,
+                },
+            }
+            yield {"type": "token", "data": {"token": msg}}
+            yield {
+                "type": "done",
+                "data": {
+                    "content": msg,
+                    "intent": "model_identity",
+                    "model": llm_service.model,
+                    "sources": [],
+                    "tools": [],
+                    "metadata": {"public_model_name": llm_service.model},
+                },
+            }
+            return
+
+        # 1b. Multi-turn conversation state handler (ONLY when not in strict selected-document RAG mode)
+        from app.services.conversation_state_service import handle_stateful_turn, record_displayed_tasks
+
+        if not force_rag:
+            stateful = handle_stateful_turn(db, conversation_id, user_query, confirm_action=confirm_action)
+            if stateful is not None:
+                yield {
+                    "type": "meta",
+                    "data": {
+                        "conversation_id": conversation_id,
+                        "intent": stateful["intent"],
+                        "router_source": "conversation_state",
+                        "reasoning": "Stateful multi-turn task flow",
+                        "requires_confirmation": bool(stateful["metadata"].get("requires_confirmation")),
+                    },
+                }
+                yield {"type": "token", "data": {"token": stateful["content"]}}
+                yield {
+                    "type": "done",
+                    "data": stateful,
+                }
+                return
+
+        if force_rag:
+            yield {"type": "status", "data": {"stage": "searching_doc", "message": "Searching selected document..."}}
+        else:
+            yield {"type": "status", "data": {"stage": "routing", "message": "Thinking..."}}
         decision = await self.plan(
             db,
             user_query,
             use_rag=use_rag,
             document_ids=document_ids,
+            selected_version_id=selected_version_id,
             confirm_action=confirm_action,
             force_rag=force_rag,
         )
@@ -223,9 +435,43 @@ class AIOrchestrator:
             },
         }
 
+        # Version comparison directly in unified chat
+        if decision.intent == "version_compare":
+            diff, markdown_text = _resolve_compare_request(db, user_query, document_ids=document_ids)
+            yield {"type": "token", "data": {"token": markdown_text}}
+            yield {
+                "type": "done",
+                "data": {
+                    "content": markdown_text,
+                    "intent": "version_compare",
+                    "model": "version_diff",
+                    "sources": [],
+                    "tools": [],
+                    "metadata": {"version_diff": diff} if diff else {},
+                },
+            }
+            return
+
+        # Clarification / Help / Missing-info response (no LLM hallucination)
+        if decision.intent == "clarification":
+            prompt_text = decision.confirmation_message or "Could you clarify what you'd like me to do?"
+            yield {"type": "token", "data": {"token": prompt_text}}
+            yield {
+                "type": "done",
+                "data": {
+                    "content": prompt_text,
+                    "intent": "clarification",
+                    "model": "router",
+                    "sources": [],
+                    "tools": [],
+                    "metadata": {"router_source": decision.router_source},
+                },
+            }
+            return
+
         # Guardrail: destructive actions require explicit user confirmation
         if decision.requires_confirmation:
-            prompt_text = decision.confirmation_message or "Please confirm this destructive action before I proceed."
+            prompt_text = decision.confirmation_message or "Please confirm this action before I proceed."
             yield {"type": "token", "data": {"token": prompt_text}}
             yield {
                 "type": "done",
@@ -244,8 +490,50 @@ class AIOrchestrator:
             }
             return
 
+        # Strict validation when RAG is requested: ensure document/version exist & have indexed embeddings
+        if decision.intent == "rag":
+            val = rag_service.validate_selected_document(
+                db,
+                document_ids=document_ids,
+                version_id=selected_version_id,
+            )
+            if not val["valid"]:
+                reason = val["reason"]
+                err_msg = (
+                    DOCUMENT_NOT_INDEXED_MESSAGE
+                    if reason in ("document_not_indexed", "no_indexed_embeddings")
+                    else NO_CONTEXT_MESSAGE
+                )
+                logger.warning(
+                    "rag_validation_failed conversation_id=%s reason=%s document_ids=%s version_id=%s",
+                    conversation_id,
+                    reason,
+                    document_ids,
+                    selected_version_id,
+                )
+                yield {"type": "token", "data": {"token": err_msg}}
+                yield {
+                    "type": "done",
+                    "data": {
+                        "content": err_msg,
+                        "intent": "rag",
+                        "model": None,
+                        "sources": [],
+                        "tools": [],
+                        "metadata": {
+                            "router_source": decision.router_source,
+                            "found_relevant_context": False,
+                            "rag_status": reason,
+                        },
+                    },
+                }
+                return
+
         tool_results: list[ToolExecutionSummary] = []
         for tc in decision.tool_calls:
+            if tc.tool_name == "document_retrieval":
+                yield {"type": "status", "data": {"stage": "embedding", "message": "Generating query embedding..."}}
+                yield {"type": "status", "data": {"stage": "retrieving", "message": "Retrieving relevant content..."}}
             yield {
                 "type": "tool_start",
                 "data": {"tool_name": tc.tool_name, "arguments": tc.arguments, "reason": tc.reason},
@@ -255,7 +543,12 @@ class AIOrchestrator:
                 tc,
                 conversation_id=conversation_id,
                 document_ids=document_ids,
+                selected_version_id=selected_version_id,
             )
+            if summary.tool_name == "task_management" and summary.success and summary.data:
+                shown = summary.data.get("tasks") or summary.data.get("matches")
+                if shown:
+                    record_displayed_tasks(db, conversation_id, shown)
             tool_results.append(summary)
             yield {"type": "tool_result", "data": summary.model_dump()}
 
@@ -263,8 +556,13 @@ class AIOrchestrator:
         if sources:
             yield {"type": "sources", "data": {"sources": [s.model_dump() for s in sources]}}
 
-        # Pure RAG with zero relevant chunks -> answer honestly without hallucinating
         if decision.intent == "rag" and not sources:
+            logger.info(
+                "rag_no_relevant_chunks conversation_id=%s document_ids=%s version_id=%s",
+                conversation_id,
+                document_ids,
+                selected_version_id,
+            )
             yield {"type": "token", "data": {"token": NO_CONTEXT_MESSAGE}}
             yield {
                 "type": "done",
@@ -274,24 +572,30 @@ class AIOrchestrator:
                     "model": None,
                     "sources": [],
                     "tools": [t.model_dump() for t in tool_results],
-                    "metadata": {"router_source": decision.router_source, "found_relevant_context": False},
+                    "metadata": {
+                        "router_source": decision.router_source,
+                        "found_relevant_context": False,
+                        "rag_status": "insufficient_evidence",
+                    },
                 },
             }
             return
 
-        # Build the right prompt for Qwen3
+        gen_start = time.perf_counter()
         if decision.intent == "rag" and sources:
+            logger.info(
+                "rag_context_passed conversation_id=%s source_count=%d total_context_chars=%d",
+                conversation_id,
+                len(sources),
+                sum(len(t) for t in chunk_texts),
+            )
             messages = build_rag_messages(user_query, sources, chunk_texts, history=history)
-            yield {"type": "status", "data": {"stage": "generating", "message": "Writing your answer..."}}
+            yield {"type": "status", "data": {"stage": "generating", "message": "Generating document-based answer..."}}
         elif tool_results:
-            # For instant deterministic tools (calc, weather, datetime, task) we can still
-            # return crisp verified results without slowing down on CPU if it's pure single-tool.
-            # If any tool has data, produce clean verified markdown directly (fast, zero hallucination!)
-            # and keep LLM synthesis for multi-tool+RAG combos.
             if decision.intent == "multi_tool" and sources:
                 messages = build_rag_messages(user_query, sources, chunk_texts, history=history)
             else:
-                direct_text = _format_deterministic_tool_response(tool_results)
+                direct_text = redact_secrets(_format_deterministic_tool_response(tool_results))
                 yield {"type": "token", "data": {"token": direct_text}}
                 yield {
                     "type": "done",
@@ -312,18 +616,28 @@ class AIOrchestrator:
         full_text_parts: list[str] = []
         try:
             async for token in llm_service.stream_chat(messages):
-                full_text_parts.append(token)
-                yield {"type": "token", "data": {"token": token}}
+                safe_tok = redact_secrets(token)
+                full_text_parts.append(safe_tok)
+                yield {"type": "token", "data": {"token": safe_tok}}
         except ServiceUnavailableError as exc:
             if tool_results:
-                fallback = _format_deterministic_tool_response(tool_results)
+                fallback = redact_secrets(_format_deterministic_tool_response(tool_results))
                 full_text_parts.append(fallback)
                 yield {"type": "token", "data": {"token": fallback}}
             else:
                 yield {"type": "error", "data": {"code": exc.code, "message": exc.message}}
                 return
 
-        final_content = "".join(full_text_parts).strip()
+        final_content = redact_secrets("".join(full_text_parts).strip())
+        if decision.intent == "rag" and sources:
+            logger.info(
+                "rag_answer_generated conversation_id=%s model=%s source_count=%d answer_chars=%d duration_ms=%.1f",
+                conversation_id,
+                llm_service.model,
+                len(sources),
+                len(final_content),
+                (time.perf_counter() - gen_start) * 1000,
+            )
         yield {
             "type": "done",
             "data": {
@@ -332,7 +646,14 @@ class AIOrchestrator:
                 "model": llm_service.model,
                 "sources": [s.model_dump() for s in sources],
                 "tools": [t.model_dump() for t in tool_results],
-                "metadata": {"router_source": decision.router_source},
+                "metadata": {
+                    "router_source": decision.router_source,
+                    **(
+                        {"found_relevant_context": True, "rag_status": "answered_from_document"}
+                        if (decision.intent == "rag" and sources)
+                        else {}
+                    ),
+                },
             },
         }
 
@@ -344,16 +665,73 @@ class AIOrchestrator:
         conversation_id: str,
         use_rag: bool = True,
         document_ids: list[str] | None = None,
+        selected_version_id: str | None = None,
         confirm_action: bool = False,
+        force_rag: bool = False,
     ) -> dict[str, Any]:
         """Non-streaming orchestration returning the complete structured result."""
+        verdict = evaluate_user_input(user_query, db=db, conversation_id=conversation_id)
+        if not verdict.allowed:
+            return {
+                "content": verdict.refusal_message or "I can't help with that request.",
+                "intent": "security_refusal",
+                "model": "security_guard",
+                "sources": [],
+                "tools": [],
+                "metadata": {
+                    "security_category": verdict.category,
+                    "reason_code": verdict.reason_code,
+                },
+            }
+
+        if verdict.category == "model_identity":
+            return {
+                "content": build_model_identity_response(),
+                "intent": "model_identity",
+                "model": llm_service.model,
+                "sources": [],
+                "tools": [],
+                "metadata": {"public_model_name": llm_service.model},
+            }
+
+        from app.services.conversation_state_service import handle_stateful_turn, record_displayed_tasks
+
+        if not force_rag:
+            stateful = handle_stateful_turn(db, conversation_id, user_query, confirm_action=confirm_action)
+            if stateful is not None:
+                return stateful
+
         decision = await self.plan(
             db,
             user_query,
             use_rag=use_rag,
             document_ids=document_ids,
+            selected_version_id=selected_version_id,
             confirm_action=confirm_action,
+            force_rag=force_rag,
         )
+
+        if decision.intent == "clarification":
+            return {
+                "content": decision.confirmation_message or "Could you clarify what you'd like me to do?",
+                "intent": "clarification",
+                "model": "router",
+                "sources": [],
+                "tools": [],
+                "metadata": {"router_source": decision.router_source},
+            }
+
+        if decision.intent == "version_compare":
+            diff, markdown_text = _resolve_compare_request(db, user_query, document_ids=document_ids)
+            return {
+                "content": markdown_text,
+                "intent": "version_compare",
+                "model": "version_diff",
+                "sources": [],
+                "tools": [],
+                "metadata": {"version_diff": diff} if diff else {},
+            }
+
         if decision.requires_confirmation:
             return {
                 "content": decision.confirmation_message or "Please confirm this action.",
@@ -361,14 +739,52 @@ class AIOrchestrator:
                 "model": None,
                 "sources": [],
                 "tools": [],
-                "metadata": {"requires_confirmation": True, "router_source": decision.router_source},
+                "metadata": {
+                    "requires_confirmation": True,
+                    "pending_query": user_query,
+                    "router_source": decision.router_source,
+                },
             }
+
+        if decision.intent == "rag":
+            val = rag_service.validate_selected_document(
+                db,
+                document_ids=document_ids,
+                version_id=selected_version_id,
+            )
+            if not val["valid"]:
+                reason = val["reason"]
+                err_msg = (
+                    DOCUMENT_NOT_INDEXED_MESSAGE
+                    if reason in ("document_not_indexed", "no_indexed_embeddings")
+                    else NO_CONTEXT_MESSAGE
+                )
+                return {
+                    "content": err_msg,
+                    "intent": "rag",
+                    "model": None,
+                    "sources": [],
+                    "tools": [],
+                    "metadata": {
+                        "router_source": decision.router_source,
+                        "found_relevant_context": False,
+                        "rag_status": reason,
+                    },
+                }
 
         tool_results: list[ToolExecutionSummary] = []
         for tc in decision.tool_calls:
             summary = await self.execute_tool_call(
-                db, tc, conversation_id=conversation_id, document_ids=document_ids
+                db,
+                tc,
+                conversation_id=conversation_id,
+                document_ids=document_ids,
+                selected_version_id=selected_version_id,
             )
+            if summary.tool_name == "task_management" and summary.success and summary.data:
+                shown = summary.data.get("tasks") or summary.data.get("matches")
+                if shown:
+                    record_displayed_tasks(db, conversation_id, shown)
             tool_results.append(summary)
 
         sources, chunk_texts = self._extract_rag_sources(tool_results)
@@ -379,13 +795,44 @@ class AIOrchestrator:
                 "model": None,
                 "sources": [],
                 "tools": tool_results,
-                "metadata": {"router_source": decision.router_source, "found_relevant_context": False},
+                "metadata": {
+                    "router_source": decision.router_source,
+                    "found_relevant_context": False,
+                    "rag_status": "insufficient_evidence",
+                },
             }
 
         if decision.intent == "rag" and sources:
+            logger.info(
+                "rag_context_passed conversation_id=%s source_count=%d total_context_chars=%d",
+                conversation_id,
+                len(sources),
+                sum(len(t) for t in chunk_texts),
+            )
+            t_gen = time.perf_counter()
             messages = build_rag_messages(user_query, sources, chunk_texts, history=history)
             answer = await llm_service.chat(messages, temperature=0.2)
             model_used = llm_service.model
+            logger.info(
+                "rag_answer_generated conversation_id=%s model=%s source_count=%d answer_chars=%d duration_ms=%.1f",
+                conversation_id,
+                model_used,
+                len(sources),
+                len(answer or ""),
+                (time.perf_counter() - t_gen) * 1000,
+            )
+            return {
+                "content": redact_secrets(answer or NO_CONTEXT_MESSAGE),
+                "intent": "rag",
+                "model": model_used,
+                "sources": sources,
+                "tools": tool_results,
+                "metadata": {
+                    "router_source": decision.router_source,
+                    "found_relevant_context": True,
+                    "rag_status": "answered_from_document",
+                },
+            }
         elif tool_results:
             if decision.intent == "multi_tool" and sources:
                 messages = build_tool_synthesis_messages(
@@ -406,7 +853,7 @@ class AIOrchestrator:
             model_used = llm_service.model
 
         return {
-            "content": answer,
+            "content": redact_secrets(answer),
             "intent": decision.intent,
             "model": model_used,
             "sources": sources,

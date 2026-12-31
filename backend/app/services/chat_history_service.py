@@ -55,6 +55,8 @@ def list_conversations_with_meta(
             title=c.title,
             chat_type=c.chat_type or "general",
             document_ids_json=c.document_ids_json,
+            selected_document_id=c.selected_document_id,
+            selected_version_id=c.selected_version_id,
             created_at=c.created_at,
             updated_at=c.updated_at,
             message_count=counts.get(c.id, 0),
@@ -85,6 +87,8 @@ def get_conversation_detail(db: Session, conversation_id: str) -> ConversationDe
         title=conv.title,
         chat_type=conv.chat_type or "general",
         document_ids_json=conv.document_ids_json,
+        selected_document_id=conv.selected_document_id,
+        selected_version_id=conv.selected_version_id,
         created_at=conv.created_at,
         updated_at=conv.updated_at,
         message_count=len(messages),
@@ -96,15 +100,22 @@ def get_conversation_detail(db: Session, conversation_id: str) -> ConversationDe
 def rename_conversation(
     db: Session,
     conversation_id: str,
-    new_title: str,
+    new_title: str | None = None,
     document_ids: list[str] | None = None,
+    selected_document_id: str | None = None,
+    selected_version_id: str | None = None,
 ) -> ConversationOut:
     conv = db.get(Conversation, conversation_id)
     if conv is None:
         raise NotFoundError(f"Conversation '{conversation_id}' not found.", code="conversation_not_found")
-    conv.title = new_title.strip()[:200]
+    if new_title is not None:
+        conv.title = new_title.strip()[:200]
     if document_ids is not None:
         conv.document_ids_json = document_ids
+    if selected_document_id is not None:
+        conv.selected_document_id = selected_document_id or None
+    if selected_version_id is not None:
+        conv.selected_version_id = selected_version_id or None
     db.add(conv)
     db.commit()
     db.refresh(conv)
@@ -116,6 +127,8 @@ def rename_conversation(
         title=conv.title,
         chat_type=conv.chat_type or "general",
         document_ids_json=conv.document_ids_json,
+        selected_document_id=conv.selected_document_id,
+        selected_version_id=conv.selected_version_id,
         created_at=conv.created_at,
         updated_at=conv.updated_at,
         message_count=msg_count,

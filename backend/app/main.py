@@ -6,7 +6,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-from app.api.routes import chat, documents, health, tasks, tools, weather
+from app.api.routes import chat, diagnostics, documents, health, tasks, tools, weather
 from app.core.config import get_settings
 from app.core.exceptions import register_exception_handlers
 from app.core.logging import setup_logging
@@ -70,6 +70,7 @@ def create_app() -> FastAPI:
     app.include_router(tasks.router, prefix=api_prefix)
     app.include_router(weather.router, prefix=api_prefix)
     app.include_router(tools.router, prefix=api_prefix)
+    app.include_router(diagnostics.router, prefix=api_prefix)
 
     @app.get("/", tags=["Root"])
     def root() -> dict[str, str]:

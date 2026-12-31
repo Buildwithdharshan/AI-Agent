@@ -3,7 +3,44 @@ from unittest.mock import AsyncMock, patch
 import pytest
 
 from app.schemas.weather import WeatherLocation
-from app.services.weather_service import WeatherService, describe_wmo_code
+from app.services.weather_service import (
+    WeatherService,
+    _parse_met_no_payload,
+    describe_wmo_code,
+)
+from app.schemas.weather import WeatherLocation
+
+
+def test_met_no_fallback_parser():
+    loc = WeatherLocation(name="Bengaluru", country="India", latitude=12.97, longitude=77.59)
+    sample = {
+        "properties": {
+            "timeseries": [
+                {
+                    "time": "2026-12-30T10:00:00Z",
+                    "data": {
+                        "instant": {"details": {"air_temperature": 27.4, "relative_humidity": 48.0, "wind_speed": 3.5}},
+                        "next_1_hours": {"summary": {"symbol_code": "partlycloudy_day"}},
+                    },
+                },
+                {
+                    "time": "2026-12-30T16:00:00Z",
+                    "data": {
+                        "instant": {"details": {"air_temperature": 23.0, "relative_humidity": 60.0, "wind_speed": 2.0}},
+                        "next_6_hours": {"summary": {"symbol_code": "clearsky_night"}},
+                    },
+                },
+            ]
+        }
+    }
+    parsed = _parse_met_no_payload(loc, sample, forecast_days=5, ambiguous=[])
+    assert parsed.location.name == "Bengaluru"
+    assert parsed.current_temperature_c == 27.4
+    assert parsed.humidity_percent == 48
+    assert parsed.wind_speed_kmh == 12.6
+    assert parsed.condition == "Partly cloudy"
+    assert parsed.source == "MET Norway (fallback)"
+    assert len(parsed.daily_forecast) == 1
 
 
 def test_wmo_code_descriptions():

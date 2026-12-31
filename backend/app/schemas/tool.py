@@ -9,12 +9,16 @@ from pydantic import BaseModel, ConfigDict, Field
 IntentType = Literal[
     "general_chat",
     "rag",
+    "version_compare",
     "weather",
     "calculator",
     "task",
     "datetime",
     "chat_history",
     "document_mgmt",
+    "security_refusal",
+    "model_identity",
+    "clarification",
     "multi_tool",
 ]
 

@@ -5,8 +5,11 @@ import {
   CheckCircle2,
   Circle,
   Loader2,
+  Pencil,
   Plus,
+  Search,
   Trash2,
+  X,
 } from 'lucide-react';
 import { api } from '../lib/api';
 import { formatShortDate } from '../lib/format';
@@ -24,6 +27,7 @@ const STATUS_BADGE = {
   in_progress: 'bg-cyan-100 text-cyan-700 dark:bg-cyan-950/60 dark:text-cyan-300',
   overdue: 'bg-red-100 text-red-700 dark:bg-red-950/70 dark:text-red-300',
   completed: 'bg-emerald-100 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300',
+  cancelled: 'bg-slate-200 text-slate-600 dark:bg-slate-800 dark:text-slate-400',
 };
 
 export function TasksView() {
@@ -42,6 +46,9 @@ export function TasksView() {
   const [submitting, setSubmitting] = useState(false);
 
   const [deleteTarget, setDeleteTarget] = useState(null);
+  const [searchQuery, setSearchQuery] = useState('');
+  const [editTarget, setEditTarget] = useState(null);
+  const [editSaving, setEditSaving] = useState(false);
 
   const fetchTasks = useCallback(async () => {
     setLoading(true);
@@ -116,6 +123,39 @@ export function TasksView() {
       setDeleteTarget(null);
     }
   };
+
+  const handleSaveEdit = async (e) => {
+    e.preventDefault();
+    if (!editTarget || !editTarget.title.trim()) return;
+    setEditSaving(true);
+    setError(null);
+    try {
+      await api.updateTask(editTarget.id, {
+        title: editTarget.title.trim(),
+        description: editTarget.description?.trim() || null,
+        priority: editTarget.priority,
+        status: editTarget.status,
+        due_date: editTarget.due_date || null,
+      });
+      setEditTarget(null);
+      fetchTasks();
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setEditSaving(false);
+    }
+  };
+
+  const visibleTasks = searchQuery.trim()
+    ? tasks.filter((t) => {
+        const q = searchQuery.trim().toLowerCase();
+        return (
+          t.title.toLowerCase().includes(q) ||
+          (t.description || '').toLowerCase().includes(q) ||
+          t.id.toLowerCase().includes(q)
+        );
+      })
+    : tasks;
 
   return (
     <div className="mx-auto max-w-4xl p-4 sm:p-6 space-y-6 animate-fade-in">
@@ -209,6 +249,7 @@ export function TasksView() {
             ['in_progress', 'In Progress'],
             ['overdue', 'Overdue'],
             ['completed', 'Completed'],
+            ['cancelled', 'Cancelled'],
           ].map(([st, label]) => (
             <button
               key={st}
@@ -223,17 +264,29 @@ export function TasksView() {
             </button>
           ))}
         </div>
-        <select
-          value={priorityFilter}
-          onChange={(e) => setPriorityFilter(e.target.value)}
-          className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 px-3 py-1.5 text-xs font-medium outline-none"
-        >
-          <option value="all">All priorities</option>
-          <option value="critical">Critical priority</option>
-          <option value="high">High priority</option>
-          <option value="medium">Medium priority</option>
-          <option value="low">Low priority</option>
-        </select>
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="relative">
+            <Search className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-slate-400" />
+            <input
+              type="text"
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              placeholder="Search tasks..."
+              className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 py-1.5 pl-8 pr-3 text-xs outline-none focus:border-indigo-500"
+            />
+          </div>
+          <select
+            value={priorityFilter}
+            onChange={(e) => setPriorityFilter(e.target.value)}
+            className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 px-3 py-1.5 text-xs font-medium outline-none"
+          >
+            <option value="all">All priorities</option>
+            <option value="critical">Critical priority</option>
+            <option value="high">High priority</option>
+            <option value="medium">Medium priority</option>
+            <option value="low">Low priority</option>
+          </select>
+        </div>
       </div>
 
       {error && (
@@ -249,13 +302,13 @@ export function TasksView() {
           <div className="flex items-center justify-center p-10 text-sm text-slate-400 gap-2">
             <Loader2 className="h-4 w-4 animate-spin" /> Loading tasks...
           </div>
-        ) : tasks.length === 0 ? (
+        ) : visibleTasks.length === 0 ? (
           <div className="p-10 text-center text-sm text-slate-500 dark:text-slate-400">
             No tasks match your current filters.
           </div>
         ) : (
           <div className="divide-y divide-slate-200 dark:divide-slate-800">
-            {tasks.map((task) => {
+            {visibleTasks.map((task) => {
               const done = task.status === 'completed';
               return (
                 <div
@@ -310,19 +363,94 @@ export function TasksView() {
                       <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">{task.description}</p>
                     )}
                   </div>
-                  <button
-                    onClick={() => setDeleteTarget(task)}
-                    className="rounded-lg p-1.5 text-slate-400 hover:bg-rose-100 hover:text-rose-600 dark:hover:bg-rose-950/60 dark:hover:text-rose-400 transition"
-                    title="Delete task"
-                  >
-                    <Trash2 className="h-4 w-4" />
-                  </button>
+                  <div className="flex items-center gap-1 shrink-0">
+                    <button
+                      onClick={() => setEditTarget({ ...task, due_date: task.due_date || '' })}
+                      className="rounded-lg p-1.5 text-slate-400 hover:bg-indigo-100 hover:text-indigo-600 dark:hover:bg-indigo-950/60 dark:hover:text-indigo-400 transition"
+                      title="Edit task"
+                    >
+                      <Pencil className="h-4 w-4" />
+                    </button>
+                    <button
+                      onClick={() => setDeleteTarget(task)}
+                      className="rounded-lg p-1.5 text-slate-400 hover:bg-rose-100 hover:text-rose-600 dark:hover:bg-rose-950/60 dark:hover:text-rose-400 transition"
+                      title="Delete task"
+                    >
+                      <Trash2 className="h-4 w-4" />
+                    </button>
+                  </div>
                 </div>
               );
             })}
           </div>
         )}
       </div>
+
+      {editTarget && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 backdrop-blur-sm p-4 animate-fade-in">
+          <form
+            onSubmit={handleSaveEdit}
+            className="w-full max-w-md rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 shadow-2xl space-y-3"
+          >
+            <div className="flex items-center justify-between">
+              <h3 className="text-sm font-semibold text-slate-900 dark:text-white">Edit Task</h3>
+              <button type="button" onClick={() => setEditTarget(null)} className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800">
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <input
+              type="text"
+              value={editTarget.title}
+              onChange={(e) => setEditTarget((prev) => ({ ...prev, title: e.target.value }))}
+              placeholder="Task title"
+              className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 text-sm outline-none focus:border-indigo-500"
+            />
+            <textarea
+              rows={2}
+              value={editTarget.description || ''}
+              onChange={(e) => setEditTarget((prev) => ({ ...prev, description: e.target.value }))}
+              placeholder="Description (optional)"
+              className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 text-xs outline-none focus:border-indigo-500"
+            />
+            <div className="grid grid-cols-3 gap-2">
+              <select
+                value={editTarget.priority}
+                onChange={(e) => setEditTarget((prev) => ({ ...prev, priority: e.target.value }))}
+                className="rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-2 py-2 text-xs outline-none"
+              >
+                <option value="low">Low</option>
+                <option value="medium">Medium</option>
+                <option value="high">High</option>
+                <option value="critical">Critical</option>
+              </select>
+              <select
+                value={editTarget.status}
+                onChange={(e) => setEditTarget((prev) => ({ ...prev, status: e.target.value }))}
+                className="rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-2 py-2 text-xs outline-none"
+              >
+                <option value="pending">Pending</option>
+                <option value="in_progress">In Progress</option>
+                <option value="completed">Completed</option>
+                <option value="cancelled">Cancelled</option>
+              </select>
+              <input
+                type="date"
+                value={editTarget.due_date || ''}
+                onChange={(e) => setEditTarget((prev) => ({ ...prev, due_date: e.target.value }))}
+                className="rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-2 py-2 text-xs outline-none"
+              />
+            </div>
+            <div className="flex justify-end gap-2 pt-2">
+              <button type="button" onClick={() => setEditTarget(null)} className="rounded-xl border border-slate-200 dark:border-slate-700 px-3.5 py-1.5 text-xs font-medium">
+                Cancel
+              </button>
+              <button type="submit" disabled={editSaving || !editTarget.title.trim()} className="rounded-xl bg-indigo-600 px-4 py-1.5 text-xs font-medium text-white hover:bg-indigo-700 disabled:opacity-50">
+                {editSaving ? 'Saving...' : 'Save Changes'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
 
       <ConfirmDialog
         open={Boolean(deleteTarget)}

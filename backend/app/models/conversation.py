@@ -20,6 +20,9 @@ class Conversation(Base, TimestampMixin):
     title: Mapped[str] = mapped_column(String(200), nullable=False, default="New Chat")
     chat_type: Mapped[str] = mapped_column(String(20), nullable=False, default="general", index=True)  # general | rag
     document_ids_json: Mapped[list[str] | None] = mapped_column(JSON, nullable=True)
+    selected_document_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    selected_version_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    state_json: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
 
     messages: Mapped[list["Message"]] = relationship(
         "Message",
