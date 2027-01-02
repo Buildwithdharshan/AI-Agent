@@ -13,6 +13,10 @@ from sqlalchemy.pool import StaticPool
 os.environ["DATABASE_URL"] = "sqlite:///:memory:"
 os.environ["MCP_TRANSPORT"] = "inprocess"
 os.environ["ROUTER_USE_LLM_FALLBACK"] = "false"
+# Legacy single-tenant test suites run without Bearer headers;
+# test_saas_multitenant.py explicitly enables AUTH_REQUIRED=true.
+os.environ["AUTH_REQUIRED"] = "false"
+os.environ["EXPOSE_DEV_TOKENS"] = "true"
 
 from app.api.deps import get_db
 from app.core.config import get_settings
@@ -55,6 +59,9 @@ def db(test_engine) -> Generator[Session, None, None]:
 
 @pytest.fixture()
 def client(db: Session) -> Generator[TestClient, None, None]:
+    from app.services.rate_limit_service import rate_limit_service
+
+    rate_limit_service.reset()
     app = create_app()
 
     def _override_get_db():
@@ -64,3 +71,4 @@ def client(db: Session) -> Generator[TestClient, None, None]:
     with TestClient(app) as test_client:
         yield test_client
     app.dependency_overrides.clear()
+    rate_limit_service.reset()

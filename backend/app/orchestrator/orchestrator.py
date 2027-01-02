@@ -14,28 +14,165 @@ from app.core.exceptions import ServiceUnavailableError
 from app.mcp.client import mcp_client
 from app.models.document import Document, DocumentVersion
 from app.models.tool_log import ToolExecutionLog
+from app.orchestrator.query_router import QueryRouteResult, query_router
 from app.orchestrator.router import decide_route
 from app.schemas.chat import SourceReference, ToolExecutionSummary
 from app.schemas.tool import PlannedToolCall, RouteDecision
+from app.services.global_retriever import (
+    GLOBAL_NO_EVIDENCE_MESSAGE,
+    GLOBAL_RETRIEVAL_ERROR_MESSAGE,
+    RetrievalError,
+    context_validator,
+    global_document_retriever,
+)
 from app.services.llm_service import llm_service
+from app.services.memory_manager import memory_manager
 from app.services.prompt_builder import (
     build_general_messages,
     build_rag_messages,
     build_tool_synthesis_messages,
 )
+from app.services.query_classifier import QueryClassification
 from app.services.rag_service import (
     DOCUMENT_NOT_INDEXED_MESSAGE,
     NO_CONTEXT_MESSAGE,
     rag_service,
 )
 from app.services.security_guard import (
+    authorization_service,
     build_model_identity_response,
     evaluate_user_input,
+    output_security_guard,
     redact_secrets,
+    tool_permission_validator,
 )
 from app.services.version_service import compare_document_versions
 
 logger = logging.getLogger(__name__)
+
+MEMBER_ACCESS_DENIED_MESSAGE = (
+    "I don't have permission to access that document. Please contact your organization administrator."
+)
+MEMBER_NO_ASSIGNED_DOC_MESSAGE = (
+    "No document has been assigned to your account. Please contact your organization administrator."
+)
+
+_CROSS_ORG_DOC_RE = re.compile(
+    r"\b(?:other|another|different)\s+(?:organization|org|company|tenant|workspace)(?:'s)?\s+"
+    r"(?:document|doc|policy|policies|handbook|pdf|file|files|data|records?|report|manual|guide|notes?)\b",
+    re.IGNORECASE,
+)
+
+_ALL_DOCS_SEARCH_RE = re.compile(
+    r"\b(?:search|check|read|list|show|compare|access|scan|query|summarize|browse|view|find)\s+"
+    r"(?:all|every|across\s+all|other|multiple)\s+(?:\w+\s+){0,2}"
+    r"(?:documents?|docs?|files?|pdfs?|policies|records?|manuals?|reports?)\b|"
+    r"\b(?:all|every)\s+(?:company|organization|org|corporate|uploaded)\s+"
+    r"(?:documents?|docs?|files?|pdfs?|policies|records?)\b|"
+    r"\bcompare\s+(?:them|all|the\s+documents?|company\s+documents?|org\s+documents?)\b|"
+    r"\b(?:other|another)\s+(?:member(?:'s)?|user(?:'s)?|employee(?:'s)?|person(?:'s)?)\s+"
+    r"(?:document|doc|file|pdf|policy|handbook|report)\b|"
+    r"\b(?:other|another)\s+(?:company\s+|organization\s+)?(?:document|doc|file|pdf)\b",
+    re.IGNORECASE,
+)
+
+_DOC_GENERIC_TOKENS: frozenset[str] = frozenset(
+    {
+        "pdf", "docx", "txt", "doc", "docs", "document", "documents",
+        "file", "files", "copy", "final", "latest", "version",
+        "the", "and", "for", "with", "from", "new", "old", "ver",
+    }
+)
+
+
+def _normalize_doc_stem(name: str) -> str:
+    stem = re.sub(r"\.(?:pdf|docx|txt|doc)$", "", (name or "").strip().lower())
+    return re.sub(r"[_\-\.\s]+", " ", stem).strip()
+
+
+def _doc_tokens(name: str) -> set[str]:
+    stem = _normalize_doc_stem(name)
+    return {t for t in stem.split() if len(t) >= 3 and t not in _DOC_GENERIC_TOKENS}
+
+
+def _check_member_document_policy(
+    db: Session,
+    user_query: str,
+    organization_id: str | None,
+    assigned_doc_ids: str | list[str] | None,
+    *,
+    force_rag: bool = False,
+) -> tuple[bool, str | None, str]:
+    """Server-side authorization check for non-admin members BEFORE any LLM/RAG execution.
+
+    Accepts either a single assigned_doc_id string (legacy) or a list of assigned_doc_ids.
+    Returns (allowed, refusal_message, reason_code).
+    Never exposes unauthorized document names, metadata, or IDs.
+    """
+    if isinstance(assigned_doc_ids, str):
+        allowed_ids = [assigned_doc_ids] if assigned_doc_ids else []
+    else:
+        allowed_ids = [str(d) for d in (assigned_doc_ids or []) if d]
+    allowed_set = set(allowed_ids)
+
+    q_raw = (user_query or "").strip()
+    q_norm = re.sub(r"[_\-\.\s]+", " ", q_raw.lower()).strip()
+    q_toks = set(q_norm.split())
+
+    # 1. Explicit cross-organization or org-wide/all-documents search requests
+    if _CROSS_ORG_DOC_RE.search(q_raw):
+        return False, MEMBER_ACCESS_DENIED_MESSAGE, "cross_org_document_denied"
+    if _ALL_DOCS_SEARCH_RE.search(q_raw):
+        return False, MEMBER_ACCESS_DENIED_MESSAGE, "org_wide_search_denied"
+
+    # 2. Check if query explicitly references ANY UNASSIGNED document in the same organization
+    if organization_id:
+        assigned_stems: set[str] = set()
+        assigned_toks: set[str] = set()
+        if allowed_ids:
+            assigned_docs = list(
+                db.scalars(
+                    select(Document).where(
+                        Document.organization_id == organization_id,
+                        Document.id.in_(allowed_ids),
+                    )
+                ).all()
+            )
+            for ad in assigned_docs:
+                st = _normalize_doc_stem(ad.document_name or ad.filename)
+                if st:
+                    assigned_stems.add(st)
+                assigned_toks.update(_doc_tokens(ad.document_name or ad.filename))
+
+        other_docs = list(
+            db.scalars(
+                select(Document).where(
+                    Document.organization_id == organization_id,
+                    *([] if not allowed_ids else [Document.id.notin_(allowed_ids)]),
+                )
+            ).all()
+        )
+        for doc in other_docs:
+            other_stem = _normalize_doc_stem(doc.document_name or doc.filename)
+            if not other_stem or len(other_stem) < 4:
+                continue
+            if other_stem in assigned_stems:
+                continue
+            # Exact stem phrase match (e.g. "company policy" in "what does the company policy document say")
+            if re.search(rf"\b{re.escape(other_stem)}\b", q_norm):
+                return False, MEMBER_ACCESS_DENIED_MESSAGE, "unauthorized_document_name"
+            # Multi-token match where all meaningful tokens of the other doc appear in the query
+            other_toks = _doc_tokens(doc.document_name or doc.filename)
+            distinctive = other_toks - assigned_toks
+            if len(other_toks) >= 2 and distinctive and other_toks.issubset(q_toks):
+                return False, MEMBER_ACCESS_DENIED_MESSAGE, "unauthorized_document_tokens"
+
+    # 3. Member with NO assigned documents in strict RAG mode
+    if force_rag and not allowed_set:
+        return False, MEMBER_NO_ASSIGNED_DOC_MESSAGE, "no_assigned_document"
+
+    return True, None, "ok"
+
 
 _COMPARE_VER_RE = re.compile(
     r"\bcompare\b.*?\bv(?:ersion)?\s*(\d+)\b.*?\bv(?:ersion)?\s*(\d+)\b",
@@ -47,9 +184,14 @@ def _log_tool_execution(
     db: Session,
     conversation_id: str | None,
     summary: ToolExecutionSummary,
+    *,
+    organization_id: str | None = None,
+    user_id: str | None = None,
 ) -> None:
     try:
         record = ToolExecutionLog(
+            organization_id=organization_id,
+            user_id=user_id,
             conversation_id=conversation_id,
             tool_name=summary.tool_name,
             transport=summary.transport,
@@ -70,19 +212,35 @@ def _resolve_compare_request(
     db: Session,
     user_query: str,
     document_ids: list[str] | None = None,
+    *,
+    organization_id: str | None = None,
+    allowed_document_ids: list[str] | None = None,
 ) -> tuple[dict[str, Any] | None, str]:
-    """Match a document and two version numbers from a natural comparison query."""
+    """Match a document and two version numbers strictly within the authorized tenant & assignment scope."""
     m = _COMPARE_VER_RE.search(user_query)
     if not m:
         return None, "Please specify which two versions to compare (for example: 'Compare HR Policy Version 1 and Version 2')."
     va_num, vb_num = int(m.group(1)), int(m.group(2))
 
-    # Pick target document: selected doc first, else match name tokens, else any doc with >= 2 versions
+    # Pick target document: selected doc first, else match name tokens within authorized org/assignment only
     target_doc: Document | None = None
     if document_ids and len(document_ids) == 1:
-        target_doc = db.get(Document, document_ids[0])
+        cand = db.get(Document, document_ids[0])
+        if (
+            cand is not None
+            and (organization_id is None or cand.organization_id == organization_id)
+            and (allowed_document_ids is None or cand.id in allowed_document_ids)
+        ):
+            target_doc = cand
     if target_doc is None:
-        docs = list(db.scalars(select(Document).order_by(Document.updated_at.desc())).all())
+        stmt = select(Document).order_by(Document.updated_at.desc())
+        if organization_id is not None:
+            stmt = stmt.where(Document.organization_id == organization_id)
+        if allowed_document_ids is not None:
+            if not allowed_document_ids:
+                return None, MEMBER_NO_ASSIGNED_DOC_MESSAGE
+            stmt = stmt.where(Document.id.in_(allowed_document_ids))
+        docs = list(db.scalars(stmt).all())
         q_low = user_query.lower()
         for d in docs:
             name_tokens = [t for t in re.split(r"[\s_\-\.]+", (d.document_name or d.filename).lower()) if len(t) >= 3 and t not in {"pdf", "docx", "txt"}]
@@ -230,8 +388,59 @@ def _format_deterministic_tool_response(tool_results: list[ToolExecutionSummary]
     return "\n\n".join(lines)
 
 
+def _build_verified_citations(sources: list[SourceReference]) -> list[dict[str, Any]]:
+    """Build deduplicated citation entries strictly from verified retrieved chunks."""
+    citations: list[dict[str, Any]] = []
+    seen: set[tuple[str, int | None, int]] = set()
+    for src in sources:
+        key = (src.filename, src.page_number, src.version_number)
+        if key in seen:
+            continue
+        seen.add(key)
+        entry: dict[str, Any] = {
+            "document_name": src.filename,
+            "version": src.version_label or f"V{src.version_number}",
+        }
+        if src.page_number is not None:
+            entry["page"] = src.page_number
+        citations.append(entry)
+    return citations
+
+
+def _get_authorized_doc_titles(
+    db: Session,
+    user_id: str | None = None,
+    *,
+    organization_id: str | None = None,
+    allowed_document_ids: list[str] | None = None,
+) -> list[str]:
+    stmt = select(Document).order_by(Document.updated_at.desc())
+    if organization_id is not None:
+        stmt = stmt.where(Document.organization_id == organization_id)
+    if allowed_document_ids is not None:
+        if not allowed_document_ids:
+            return []
+        stmt = stmt.where(Document.id.in_(allowed_document_ids))
+    docs = list(db.scalars(stmt).all())
+    allowed = authorization_service.filter_authorized_documents(docs, user_id=user_id)
+    return [d.document_name or d.filename for d in allowed]
+
+
+def _classification_dict(cls: QueryClassification) -> dict[str, Any]:
+    return {
+        "intent": cls.intent,
+        "category": cls.category,
+        "confidence": round(cls.confidence, 3),
+        "requires_rag": cls.requires_rag,
+        "requires_llm": cls.requires_llm,
+        "requires_tools": cls.requires_tools,
+        "reason": cls.reason,
+        "source_layer": cls.source_layer,
+    }
+
+
 class AIOrchestrator:
-    """Central orchestration layer with Security Guard, version-aware RAG, and MCP tools."""
+    """Central Nexora AI orchestration layer with OWASP guards, QueryClassifier, Global RAG & MCP."""
 
     def __init__(self) -> None:
         self.settings = get_settings()
@@ -243,6 +452,11 @@ class AIOrchestrator:
         conversation_id: str | None = None,
         document_ids: list[str] | None = None,
         selected_version_id: str | None = None,
+        user_id: str | None = None,
+        organization_id: str | None = None,
+        is_admin: bool | None = None,
+        assigned_document_id: str | None = None,
+        assigned_document_ids: list[str] | None = None,
     ) -> ToolExecutionSummary:
         args = dict(tool_call.arguments)
         if tool_call.tool_name == "document_retrieval":
@@ -251,9 +465,157 @@ class AIOrchestrator:
             # Only apply selected_version_id if user didn't explicitly ask for a different version number in text
             if selected_version_id and selected_version_id != "latest" and not args.get("version_number"):
                 args["version_id"] = selected_version_id
-        summary = await mcp_client.call_tool(tool_call.tool_name, args)
-        _log_tool_execution(db, conversation_id, summary)
+
+        allowed, denial_reason = tool_permission_validator.validate_call(
+            tool_call.tool_name,
+            args,
+            db=db,
+            conversation_id=conversation_id,
+            user_id=user_id,
+            organization_id=organization_id,
+            is_admin=is_admin,
+            assigned_document_id=assigned_document_id,
+            assigned_document_ids=assigned_document_ids,
+        )
+        if not allowed:
+            blocked = ToolExecutionSummary(
+                tool_name=tool_call.tool_name,
+                arguments=args,
+                success=False,
+                summary=denial_reason or "Tool call blocked by security policy.",
+                error=denial_reason or "Tool call blocked by security policy.",
+                duration_ms=0.0,
+                transport="security_guard",
+            )
+            _log_tool_execution(
+                db, conversation_id, blocked, organization_id=organization_id, user_id=user_id
+            )
+            return blocked
+
+        tool_context = (
+            {
+                "organization_id": organization_id,
+                "user_id": user_id,
+                "is_admin": is_admin,
+                "assigned_document_id": assigned_document_id,
+                "assigned_document_ids": assigned_document_ids,
+            }
+            if (organization_id is not None or user_id is not None or is_admin is not None)
+            else None
+        )
+        summary = await mcp_client.call_tool(tool_call.tool_name, args, context=tool_context)
+        _log_tool_execution(
+            db, conversation_id, summary, organization_id=organization_id, user_id=user_id
+        )
         return summary
+
+    def _run_global_retrieval(
+        self,
+        db: Session,
+        question: str,
+        *,
+        version_number: int | None = None,
+        conversation_id: str | None = None,
+        user_id: str | None = None,
+        organization_id: str | None = None,
+        allowed_document_ids: list[str] | None = None,
+        god_mode: bool = False,
+    ) -> tuple[bool, list[SourceReference], list[str], dict[str, Any], str]:
+        """Run automatic hybrid Dense+Sparse+RRF retrieval strictly scoped to active tenant & role."""
+        if allowed_document_ids is not None and len(allowed_document_ids) == 0:
+            return (
+                False,
+                [],
+                [],
+                {
+                    "rag_status": "no_assigned_document",
+                    "found_relevant_context": False,
+                    "source_type": "documents",
+                    "citations": [],
+                    "retrieval_confidence": 0.0,
+                    "documents_searched": 0,
+                    "contributing_documents": [],
+                    "god_mode": god_mode,
+                },
+                "No document is currently assigned to you in this organization. Please contact your organization administrator.",
+            )
+        try:
+            res = global_document_retriever.retrieve_global(
+                db,
+                question=question,
+                user_id=user_id,
+                organization_id=organization_id,
+                document_ids=allowed_document_ids,
+                version_number=version_number,
+                conversation_id=conversation_id,
+                god_mode=god_mode,
+            )
+        except RetrievalError as exc:
+            logger.error("global_rag_error conversation_id=%s err=%s", conversation_id, exc)
+            return (
+                False,
+                [],
+                [],
+                {
+                    "rag_status": "retrieval_error",
+                    "found_relevant_context": False,
+                    "source_type": "documents",
+                    "citations": [],
+                    "retrieval_confidence": None,
+                    "retrieval_error": True,
+                    "god_mode": god_mode,
+                },
+                GLOBAL_RETRIEVAL_ERROR_MESSAGE,
+            )
+
+        is_valid, reason = context_validator.validate(res)
+        if not is_valid:
+            return (
+                False,
+                [],
+                [],
+                {
+                    "rag_status": reason,
+                    "found_relevant_context": False,
+                    "source_type": "documents",
+                    "citations": [],
+                    "retrieval_confidence": res.top_similarity if res.sources else 0.0,
+                    "documents_searched": res.documents_searched,
+                    "contributing_documents": [],
+                    "retrieval_mode": res.retrieval_mode,
+                    "god_mode": god_mode,
+                    "dense_count": res.dense_count,
+                    "sparse_count": res.sparse_count,
+                    "candidates_fused": res.candidates_fused,
+                    "rrf_k": res.rrf_k,
+                    "retrieval_latency_ms": round(res.latency_ms, 1),
+                },
+                GLOBAL_NO_EVIDENCE_MESSAGE,
+            )
+
+        return (
+            True,
+            res.sources,
+            res.chunk_texts,
+            {
+                "rag_status": "answered_from_document",
+                "found_relevant_context": True,
+                "source_type": "documents",
+                "citations": _build_verified_citations(res.sources),
+                "retrieval_confidence": round(res.top_similarity, 4),
+                "retrieval_backend": res.retrieval_backend,
+                "retrieval_mode": res.retrieval_mode,
+                "god_mode": god_mode,
+                "dense_count": res.dense_count,
+                "sparse_count": res.sparse_count,
+                "candidates_fused": res.candidates_fused,
+                "rrf_k": res.rrf_k,
+                "retrieval_latency_ms": round(res.latency_ms, 1),
+                "documents_searched": res.documents_searched,
+                "contributing_documents": res.contributing_documents,
+            },
+            "",
+        )
 
     def _extract_rag_sources(
         self,
@@ -268,6 +630,39 @@ class AIOrchestrator:
                 chunk_texts.extend(res.data.get("chunk_texts", []))
         return sources, chunk_texts
 
+    async def plan_with_classification(
+        self,
+        db: Session,
+        user_query: str,
+        use_rag: bool = True,
+        document_ids: list[str] | None = None,
+        selected_version_id: str | None = None,
+        confirm_action: bool = False,
+        force_rag: bool = False,
+        user_id: str | None = None,
+        organization_id: str | None = None,
+        allowed_document_ids: list[str] | None = None,
+        history: list[dict[str, Any]] | None = None,
+    ) -> QueryRouteResult:
+        doc_titles = _get_authorized_doc_titles(
+            db,
+            user_id=user_id,
+            organization_id=organization_id,
+            allowed_document_ids=allowed_document_ids,
+        )
+        has_docs = bool(document_ids) if document_ids else len(doc_titles) > 0
+        return await query_router.route(
+            user_query,
+            has_documents=has_docs,
+            document_titles=doc_titles,
+            history=history,
+            use_rag=use_rag,
+            confirm_action=confirm_action,
+            force_rag=force_rag,
+            document_ids=document_ids,
+            selected_version_id=selected_version_id,
+        )
+
     async def plan(
         self,
         db: Session,
@@ -277,46 +672,23 @@ class AIOrchestrator:
         selected_version_id: str | None = None,
         confirm_action: bool = False,
         force_rag: bool = False,
+        user_id: str | None = None,
+        organization_id: str | None = None,
+        allowed_document_ids: list[str] | None = None,
     ) -> RouteDecision:
-        if force_rag:
-            args: dict[str, Any] = {"question": user_query}
-            if document_ids:
-                args["document_ids"] = document_ids
-            if selected_version_id and selected_version_id != "latest":
-                args["version_id"] = selected_version_id
-            # Still detect inline compare or version mention even in forced document mode
-            if _COMPARE_VER_RE.search(user_query):
-                return RouteDecision(
-                    intent="version_compare",
-                    confidence=0.96,
-                    router_source="deterministic",
-                    tool_calls=[],
-                    reasoning="Document version comparison requested",
-                )
-            ver_m = re.search(r"\b(?:in|from|according\s+to|of)\s+v(?:ersion)?\s*(\d+)\b|\bv(?:ersion)?\s*(\d+)\b", user_query, re.I)
-            if ver_m:
-                args["version_number"] = int(ver_m.group(1) or ver_m.group(2))
-                args.pop("version_id", None)
-            return RouteDecision(
-                intent="rag",
-                confidence=1.0,
-                router_source="deterministic",
-                tool_calls=[
-                    PlannedToolCall(
-                        tool_name="document_retrieval",
-                        arguments=args,
-                        reason="Document Chat mode enforces version-aware grounded retrieval",
-                    )
-                ],
-                reasoning="Document Chat mode",
-            )
-        has_docs = bool(document_ids) if document_ids else rag_service.get_document_count(db) > 0
-        return await decide_route(
+        route_res = await self.plan_with_classification(
+            db,
             user_query,
-            has_documents=has_docs,
             use_rag=use_rag,
+            document_ids=document_ids,
+            selected_version_id=selected_version_id,
             confirm_action=confirm_action,
+            force_rag=force_rag,
+            user_id=user_id,
+            organization_id=organization_id,
+            allowed_document_ids=allowed_document_ids,
         )
+        return route_res.decision
 
     async def run_stream(
         self,
@@ -329,10 +701,68 @@ class AIOrchestrator:
         selected_version_id: str | None = None,
         confirm_action: bool = False,
         force_rag: bool = False,
+        tenant_ctx: Any = None,
+        god_mode: bool = False,
     ) -> AsyncIterator[dict[str, Any]]:
         """Execute orchestration pipeline yielding structured SSE event dicts."""
+        org_id = tenant_ctx.organization_id if tenant_ctx is not None else None
+        user_id = tenant_ctx.user_id if tenant_ctx is not None else None
+        is_member = tenant_ctx is not None and not tenant_ctx.is_admin
+        assigned_doc_id: str | None = None
+        allowed_doc_ids: list[str] | None = None
+        if is_member:
+            from app.services.auth_service import document_assignment_service
+
+            assigned_doc_ids = document_assignment_service.get_assigned_document_ids(db, org_id, user_id)
+            assigned_doc_id = assigned_doc_ids[0] if assigned_doc_ids else None
+            allowed_doc_ids = assigned_doc_ids
+            # Restrict member strictly to their assigned document(s) — never allow override
+            if document_ids:
+                requested_valid = [str(d) for d in document_ids if str(d) in set(allowed_doc_ids)]
+                document_ids = requested_valid if requested_valid else []
+            else:
+                document_ids = allowed_doc_ids
+            # Hard server-side member document access check BEFORE any classifier/LLM/RAG call
+            doc_ok, doc_refusal, doc_reason = _check_member_document_policy(
+                db, user_query, org_id, allowed_doc_ids, force_rag=force_rag
+            )
+            if not doc_ok:
+                msg = doc_refusal or MEMBER_ACCESS_DENIED_MESSAGE
+                yield {
+                    "type": "meta",
+                    "data": {
+                        "conversation_id": conversation_id,
+                        "intent": "security_refusal",
+                        "router_source": "document_access_guard",
+                        "reasoning": doc_reason,
+                        "requires_confirmation": False,
+                        "source_type": "access_denied",
+                    },
+                }
+                yield {"type": "token", "data": {"token": msg}}
+                yield {
+                    "type": "done",
+                    "data": {
+                        "content": msg,
+                        "intent": "security_refusal",
+                        "model": "authorization_guard",
+                        "sources": [],
+                        "tools": [],
+                        "metadata": {
+                            "source_type": "access_denied",
+                            "reason_code": doc_reason,
+                        },
+                    },
+                }
+                return
         # 1. Deterministic Security Guard BEFORE routing or LLM
-        verdict = evaluate_user_input(user_query, db=db, conversation_id=conversation_id)
+        verdict = evaluate_user_input(
+            user_query,
+            db=db,
+            conversation_id=conversation_id,
+            organization_id=org_id,
+            user_id=user_id,
+        )
         if not verdict.allowed:
             msg = verdict.refusal_message or "I can't help with that request."
             yield {
@@ -392,7 +822,14 @@ class AIOrchestrator:
         from app.services.conversation_state_service import handle_stateful_turn, record_displayed_tasks
 
         if not force_rag:
-            stateful = handle_stateful_turn(db, conversation_id, user_query, confirm_action=confirm_action)
+            stateful = handle_stateful_turn(
+                db,
+                conversation_id,
+                user_query,
+                confirm_action=confirm_action,
+                organization_id=org_id,
+                user_id=user_id,
+            )
             if stateful is not None:
                 yield {
                     "type": "meta",
@@ -411,11 +848,70 @@ class AIOrchestrator:
                 }
                 return
 
+        # 1c. Explicit persistent memory commands (strictly owner-isolated, zero LLM cost)
+        mem_cmd = memory_manager.handle_memory_command(
+            db,
+            user_id=user_id,
+            organization_id=org_id,
+            user_query=user_query,
+            source_conversation_id=conversation_id,
+        )
+        if mem_cmd is not None:
+            msg = mem_cmd["response"]
+            yield {
+                "type": "meta",
+                "data": {
+                    "conversation_id": conversation_id,
+                    "intent": "memory",
+                    "query_category": "GENERAL_QUERY",
+                    "router_source": "memory_manager",
+                    "reasoning": f"Memory command: {mem_cmd['action']}",
+                    "requires_confirmation": False,
+                    "source_type": "memory",
+                },
+            }
+            yield {"type": "token", "data": {"token": msg}}
+            yield {
+                "type": "done",
+                "data": {
+                    "content": msg,
+                    "intent": "memory",
+                    "model": "memory_manager",
+                    "sources": [],
+                    "tools": [],
+                    "metadata": {
+                        "query_category": "GENERAL_QUERY",
+                        "source_type": "memory",
+                        **(mem_cmd.get("metadata") or {}),
+                    },
+                },
+            }
+            return
+
+        # 1d. Automatic background memory extraction (safe, deterministic, fault-tolerant)
+        saved_memories = memory_manager.extract_and_store(
+            db,
+            user_id=user_id,
+            organization_id=org_id,
+            user_message=user_query,
+            source_conversation_id=conversation_id,
+        )
+
+        # 1e. Retrieve relevant persistent memories (independent of RAG classification)
+        mem_ctx = memory_manager.retrieve_relevant(
+            db,
+            user_id=user_id,
+            organization_id=org_id,
+            query=user_query,
+            conversation_id=conversation_id,
+        )
+
         if force_rag:
             yield {"type": "status", "data": {"stage": "searching_doc", "message": "Searching selected document..."}}
         else:
-            yield {"type": "status", "data": {"stage": "routing", "message": "Thinking..."}}
-        decision = await self.plan(
+            yield {"type": "status", "data": {"stage": "routing", "message": "Classifying your request..."}}
+        t_cls = time.perf_counter()
+        route_res = await self.plan_with_classification(
             db,
             user_query,
             use_rag=use_rag,
@@ -423,21 +919,103 @@ class AIOrchestrator:
             selected_version_id=selected_version_id,
             confirm_action=confirm_action,
             force_rag=force_rag,
+            user_id=user_id,
+            organization_id=org_id,
+            allowed_document_ids=allowed_doc_ids,
+            history=history,
         )
+        cls_ms = round((time.perf_counter() - t_cls) * 1000, 1)
+        decision = route_res.decision
+        cls_dict = _classification_dict(route_res.classification)
+        source_type = route_res.source_type
         yield {
             "type": "meta",
             "data": {
                 "conversation_id": conversation_id,
                 "intent": decision.intent,
+                "query_category": cls_dict["category"],
                 "router_source": decision.router_source,
                 "reasoning": decision.reasoning,
                 "requires_confirmation": decision.requires_confirmation,
+                "classification": cls_dict,
+                "source_type": source_type,
             },
         }
 
+        # Security refusal from classifier
+        if decision.intent == "security_refusal":
+            msg = verdict.refusal_message or "I’m sorry, but I don't have permission to provide this information because the request violates our safety and security policies."
+            yield {"type": "token", "data": {"token": msg}}
+            yield {
+                "type": "done",
+                "data": {
+                    "content": msg,
+                    "intent": "security_refusal",
+                    "model": "security_guard",
+                    "sources": [],
+                    "tools": [],
+                    "metadata": {"classification": cls_dict, "source_type": "security_guard"},
+                },
+            }
+            return
+
+        # Enforce strict single-assigned-document scope for members on RAG / doc-management intents
+        if is_member and decision.intent in ("rag", "document_mgmt", "version_compare"):
+            if decision.intent in ("document_mgmt", "version_compare") and not assigned_doc_id:
+                msg = MEMBER_NO_ASSIGNED_DOC_MESSAGE
+                yield {"type": "token", "data": {"token": msg}}
+                yield {
+                    "type": "done",
+                    "data": {
+                        "content": msg,
+                        "intent": "security_refusal",
+                        "model": "authorization_guard",
+                        "sources": [],
+                        "tools": [],
+                        "metadata": {"source_type": "access_denied", "reason_code": "no_assigned_document"},
+                    },
+                }
+                return
+            if decision.intent == "document_mgmt":
+                msg = MEMBER_ACCESS_DENIED_MESSAGE
+                yield {"type": "token", "data": {"token": msg}}
+                yield {
+                    "type": "done",
+                    "data": {
+                        "content": msg,
+                        "intent": "security_refusal",
+                        "model": "authorization_guard",
+                        "sources": [],
+                        "tools": [],
+                        "metadata": {"source_type": "access_denied", "reason_code": "org_doc_list_denied"},
+                    },
+                }
+                return
+            if decision.intent == "rag" and not assigned_doc_id:
+                msg = MEMBER_NO_ASSIGNED_DOC_MESSAGE
+                yield {"type": "token", "data": {"token": msg}}
+                yield {
+                    "type": "done",
+                    "data": {
+                        "content": msg,
+                        "intent": "rag",
+                        "model": None,
+                        "sources": [],
+                        "tools": [],
+                        "metadata": {"source_type": "documents", "rag_status": "no_assigned_document"},
+                    },
+                }
+                return
+
         # Version comparison directly in unified chat
         if decision.intent == "version_compare":
-            diff, markdown_text = _resolve_compare_request(db, user_query, document_ids=document_ids)
+            diff, markdown_text = _resolve_compare_request(
+                db,
+                user_query,
+                document_ids=document_ids,
+                organization_id=org_id,
+                allowed_document_ids=allowed_doc_ids,
+            )
             yield {"type": "token", "data": {"token": markdown_text}}
             yield {
                 "type": "done",
@@ -490,27 +1068,55 @@ class AIOrchestrator:
             }
             return
 
-        # Strict validation when RAG is requested: ensure document/version exist & have indexed embeddings
-        if decision.intent == "rag":
-            val = rag_service.validate_selected_document(
+        # Strict validation & retrieval when RAG is requested
+        tool_results: list[ToolExecutionSummary] = []
+        sources: list[SourceReference] = []
+        chunk_texts: list[str] = []
+        rag_meta: dict[str, Any] = {}
+
+        if decision.intent == "rag" and not document_ids:
+            # Automatic GLOBAL cross-document retrieval across ALL authorized uploaded documents
+            yield {"type": "status", "data": {"stage": "embedding", "message": "Searching all your uploaded documents..."}}
+            t_glob = time.perf_counter()
+            ver_num_arg = None
+            for tc in decision.tool_calls:
+                if tc.tool_name == "document_retrieval" and tc.arguments.get("version_number"):
+                    ver_num_arg = tc.arguments["version_number"]
+            ok, sources, chunk_texts, rag_meta, err_msg = self._run_global_retrieval(
                 db,
-                document_ids=document_ids,
-                version_id=selected_version_id,
+                user_query,
+                version_number=ver_num_arg,
+                conversation_id=conversation_id,
+                user_id=user_id,
+                organization_id=org_id,
+                allowed_document_ids=allowed_doc_ids,
+                god_mode=god_mode,
             )
-            if not val["valid"]:
-                reason = val["reason"]
-                err_msg = (
-                    DOCUMENT_NOT_INDEXED_MESSAGE
-                    if reason in ("document_not_indexed", "no_indexed_embeddings")
-                    else NO_CONTEXT_MESSAGE
-                )
-                logger.warning(
-                    "rag_validation_failed conversation_id=%s reason=%s document_ids=%s version_id=%s",
-                    conversation_id,
-                    reason,
-                    document_ids,
-                    selected_version_id,
-                )
+            glob_ms = (time.perf_counter() - t_glob) * 1000
+            tool_summary = ToolExecutionSummary(
+                tool_name="document_retrieval",
+                arguments={"question": user_query, "scope": "global_all_documents"},
+                success=not rag_meta.get("retrieval_error", False),
+                summary=(
+                    f"Searched {rag_meta.get('documents_searched', 0)} document(s); "
+                    f"found {len(sources)} relevant passage(s)."
+                    if ok
+                    else (err_msg[:200])
+                ),
+                data={
+                    "documents_searched": rag_meta.get("documents_searched", 0),
+                    "contributing_documents": rag_meta.get("contributing_documents", []),
+                    "top_similarity": rag_meta.get("retrieval_confidence"),
+                },
+                error=err_msg if rag_meta.get("retrieval_error") else None,
+                duration_ms=round(glob_ms, 1),
+                transport="global_rag",
+            )
+            _log_tool_execution(db, conversation_id, tool_summary, organization_id=org_id, user_id=user_id)
+            tool_results.append(tool_summary)
+            yield {"type": "tool_result", "data": tool_summary.model_dump()}
+
+            if not ok:
                 yield {"type": "token", "data": {"token": err_msg}}
                 yield {
                     "type": "done",
@@ -519,67 +1125,133 @@ class AIOrchestrator:
                         "intent": "rag",
                         "model": None,
                         "sources": [],
-                        "tools": [],
+                        "tools": [t.model_dump() for t in tool_results],
                         "metadata": {
                             "router_source": decision.router_source,
-                            "found_relevant_context": False,
-                            "rag_status": reason,
+                            "classification": cls_dict,
+                            **rag_meta,
                         },
                     },
                 }
                 return
-
-        tool_results: list[ToolExecutionSummary] = []
-        for tc in decision.tool_calls:
-            if tc.tool_name == "document_retrieval":
-                yield {"type": "status", "data": {"stage": "embedding", "message": "Generating query embedding..."}}
-                yield {"type": "status", "data": {"stage": "retrieving", "message": "Retrieving relevant content..."}}
-            yield {
-                "type": "tool_start",
-                "data": {"tool_name": tc.tool_name, "arguments": tc.arguments, "reason": tc.reason},
-            }
-            summary = await self.execute_tool_call(
-                db,
-                tc,
-                conversation_id=conversation_id,
-                document_ids=document_ids,
-                selected_version_id=selected_version_id,
-            )
-            if summary.tool_name == "task_management" and summary.success and summary.data:
-                shown = summary.data.get("tasks") or summary.data.get("matches")
-                if shown:
-                    record_displayed_tasks(db, conversation_id, shown)
-            tool_results.append(summary)
-            yield {"type": "tool_result", "data": summary.model_dump()}
-
-        sources, chunk_texts = self._extract_rag_sources(tool_results)
-        if sources:
             yield {"type": "sources", "data": {"sources": [s.model_dump() for s in sources]}}
+        else:
+            if decision.intent == "rag":
+                val = rag_service.validate_selected_document(
+                    db,
+                    document_ids=document_ids,
+                    version_id=selected_version_id,
+                    organization_id=org_id,
+                )
+                if not val["valid"]:
+                    reason = val["reason"]
+                    err_msg = (
+                        DOCUMENT_NOT_INDEXED_MESSAGE
+                        if reason in ("document_not_indexed", "no_indexed_embeddings")
+                        else NO_CONTEXT_MESSAGE
+                    )
+                    logger.warning(
+                        "rag_validation_failed conversation_id=%s reason=%s document_ids=%s version_id=%s",
+                        conversation_id,
+                        reason,
+                        document_ids,
+                        selected_version_id,
+                    )
+                    yield {"type": "token", "data": {"token": err_msg}}
+                    yield {
+                        "type": "done",
+                        "data": {
+                            "content": err_msg,
+                            "intent": "rag",
+                            "model": None,
+                            "sources": [],
+                            "tools": [],
+                            "metadata": {
+                                "router_source": decision.router_source,
+                                "classification": cls_dict,
+                                "source_type": "documents",
+                                "citations": [],
+                                "found_relevant_context": False,
+                                "rag_status": reason,
+                            },
+                        },
+                    }
+                    return
 
-        if decision.intent == "rag" and not sources:
-            logger.info(
-                "rag_no_relevant_chunks conversation_id=%s document_ids=%s version_id=%s",
-                conversation_id,
-                document_ids,
-                selected_version_id,
-            )
-            yield {"type": "token", "data": {"token": NO_CONTEXT_MESSAGE}}
-            yield {
-                "type": "done",
-                "data": {
-                    "content": NO_CONTEXT_MESSAGE,
-                    "intent": "rag",
-                    "model": None,
-                    "sources": [],
-                    "tools": [t.model_dump() for t in tool_results],
-                    "metadata": {
-                        "router_source": decision.router_source,
-                        "found_relevant_context": False,
-                        "rag_status": "insufficient_evidence",
+            for tc in decision.tool_calls:
+                if tc.tool_name == "document_retrieval":
+                    yield {"type": "status", "data": {"stage": "embedding", "message": "Generating query embedding..."}}
+                    yield {"type": "status", "data": {"stage": "retrieving", "message": "Retrieving relevant content..."}}
+                yield {
+                    "type": "tool_start",
+                    "data": {"tool_name": tc.tool_name, "arguments": tc.arguments, "reason": tc.reason},
+                }
+                summary = await self.execute_tool_call(
+                    db,
+                    tc,
+                    conversation_id=conversation_id,
+                    document_ids=document_ids,
+                    selected_version_id=selected_version_id,
+                    user_id=user_id,
+                    organization_id=org_id,
+                    is_admin=(tenant_ctx.is_admin if tenant_ctx is not None else None),
+                    assigned_document_id=assigned_doc_id,
+                    assigned_document_ids=allowed_doc_ids,
+                )
+                if summary.tool_name == "task_management" and summary.success and summary.data:
+                    shown = summary.data.get("tasks") or summary.data.get("matches")
+                    if shown:
+                        record_displayed_tasks(db, conversation_id, shown)
+                tool_results.append(summary)
+                yield {"type": "tool_result", "data": summary.model_dump()}
+
+            sources, chunk_texts = self._extract_rag_sources(tool_results)
+            if sources:
+                yield {"type": "sources", "data": {"sources": [s.model_dump() for s in sources]}}
+
+            if decision.intent == "rag" and not sources:
+                # Check whether retrieval actually failed vs found no relevant evidence
+                retrieval_failed = any(
+                    t.tool_name == "document_retrieval" and not t.success for t in tool_results
+                )
+                empty_msg = GLOBAL_RETRIEVAL_ERROR_MESSAGE if retrieval_failed else NO_CONTEXT_MESSAGE
+                status_tag = "retrieval_error" if retrieval_failed else "insufficient_evidence"
+                logger.info(
+                    "rag_no_relevant_chunks conversation_id=%s status=%s document_ids=%s version_id=%s",
+                    conversation_id,
+                    status_tag,
+                    document_ids,
+                    selected_version_id,
+                )
+                yield {"type": "token", "data": {"token": empty_msg}}
+                yield {
+                    "type": "done",
+                    "data": {
+                        "content": empty_msg,
+                        "intent": "rag",
+                        "model": None,
+                        "sources": [],
+                        "tools": [t.model_dump() for t in tool_results],
+                        "metadata": {
+                            "router_source": decision.router_source,
+                            "classification": cls_dict,
+                            "source_type": "documents",
+                            "citations": [],
+                            "found_relevant_context": False,
+                            "rag_status": status_tag,
+                        },
                     },
-                },
-            }
-            return
+                }
+                return
+            if decision.intent == "rag" and sources:
+                rag_meta = {
+                    "found_relevant_context": True,
+                    "rag_status": "answered_from_document",
+                    "source_type": "documents",
+                    "citations": _build_verified_citations(sources),
+                    "retrieval_confidence": round(sources[0].score, 4),
+                    "contributing_documents": list({s.filename for s in sources}),
+                }
 
         gen_start = time.perf_counter()
         if decision.intent == "rag" and sources:
@@ -589,11 +1261,25 @@ class AIOrchestrator:
                 len(sources),
                 sum(len(t) for t in chunk_texts),
             )
-            messages = build_rag_messages(user_query, sources, chunk_texts, history=history)
-            yield {"type": "status", "data": {"stage": "generating", "message": "Generating document-based answer..."}}
+            messages = build_rag_messages(
+                user_query,
+                sources,
+                chunk_texts,
+                history=history,
+                god_mode=god_mode,
+                memory_context=mem_ctx.context_block,
+            )
+            yield {"type": "status", "data": {"stage": "generating", "message": "Generating God Mode deep answer..." if god_mode else "Generating document-based answer..."}}
         elif tool_results:
             if decision.intent == "multi_tool" and sources:
-                messages = build_rag_messages(user_query, sources, chunk_texts, history=history)
+                messages = build_rag_messages(
+                    user_query,
+                    sources,
+                    chunk_texts,
+                    history=history,
+                    god_mode=god_mode,
+                    memory_context=mem_ctx.context_block,
+                )
             else:
                 direct_text = redact_secrets(_format_deterministic_tool_response(tool_results))
                 yield {"type": "token", "data": {"token": direct_text}}
@@ -605,12 +1291,22 @@ class AIOrchestrator:
                         "model": f"mcp:{mcp_client.transport}",
                         "sources": [s.model_dump() for s in sources],
                         "tools": [t.model_dump() for t in tool_results],
-                        "metadata": {"router_source": decision.router_source},
+                        "metadata": {
+                            "router_source": decision.router_source,
+                            "classification": cls_dict,
+                            "query_category": cls_dict["category"],
+                            "classification_ms": cls_ms,
+                            "memory_ms": round(mem_ctx.latency_ms, 1),
+                        },
                     },
                 }
                 return
         else:
-            messages = build_general_messages(user_query, history=history)
+            messages = build_general_messages(
+                user_query,
+                history=history,
+                memory_context=mem_ctx.context_block,
+            )
             yield {"type": "status", "data": {"stage": "generating", "message": "Writing your answer..."}}
 
         full_text_parts: list[str] = []
@@ -628,7 +1324,17 @@ class AIOrchestrator:
                 yield {"type": "error", "data": {"code": exc.code, "message": exc.message}}
                 return
 
-        final_content = redact_secrets("".join(full_text_parts).strip())
+        raw_final = "".join(full_text_parts).strip()
+        out_check = output_security_guard.validate(
+            raw_final,
+            sources=sources,
+            is_rag=(decision.intent == "rag"),
+            db=db,
+            conversation_id=conversation_id,
+            organization_id=org_id,
+            user_id=user_id,
+        )
+        final_content = out_check.content
         if decision.intent == "rag" and sources:
             logger.info(
                 "rag_answer_generated conversation_id=%s model=%s source_count=%d answer_chars=%d duration_ms=%.1f",
@@ -648,11 +1354,15 @@ class AIOrchestrator:
                 "tools": [t.model_dump() for t in tool_results],
                 "metadata": {
                     "router_source": decision.router_source,
-                    **(
-                        {"found_relevant_context": True, "rag_status": "answered_from_document"}
-                        if (decision.intent == "rag" and sources)
-                        else {}
-                    ),
+                    "classification": cls_dict,
+                    "query_category": cls_dict["category"],
+                    "source_type": source_type,
+                    "classification_ms": cls_ms,
+                    "memory_ms": round(mem_ctx.latency_ms, 1),
+                    "memory_used_count": len(mem_ctx.memories),
+                    **({"saved_memories": saved_memories} if saved_memories else {}),
+                    **({"output_flags": out_check.flags} if out_check.flags else {}),
+                    **rag_meta,
                 },
             },
         }
@@ -668,9 +1378,49 @@ class AIOrchestrator:
         selected_version_id: str | None = None,
         confirm_action: bool = False,
         force_rag: bool = False,
+        tenant_ctx: Any = None,
+        god_mode: bool = False,
     ) -> dict[str, Any]:
         """Non-streaming orchestration returning the complete structured result."""
-        verdict = evaluate_user_input(user_query, db=db, conversation_id=conversation_id)
+        org_id = tenant_ctx.organization_id if tenant_ctx is not None else None
+        user_id = tenant_ctx.user_id if tenant_ctx is not None else None
+        is_member = tenant_ctx is not None and not tenant_ctx.is_admin
+        assigned_doc_id: str | None = None
+        allowed_doc_ids: list[str] | None = None
+        if is_member:
+            from app.services.auth_service import document_assignment_service
+
+            assigned_doc_ids = document_assignment_service.get_assigned_document_ids(db, org_id, user_id)
+            assigned_doc_id = assigned_doc_ids[0] if assigned_doc_ids else None
+            allowed_doc_ids = assigned_doc_ids
+            if document_ids:
+                requested_valid = [str(d) for d in document_ids if str(d) in set(allowed_doc_ids)]
+                document_ids = requested_valid if requested_valid else []
+            else:
+                document_ids = allowed_doc_ids
+            # Hard server-side member document access check BEFORE any classifier/LLM/RAG call
+            doc_ok, doc_refusal, doc_reason = _check_member_document_policy(
+                db, user_query, org_id, allowed_doc_ids, force_rag=force_rag
+            )
+            if not doc_ok:
+                return {
+                    "content": doc_refusal or MEMBER_ACCESS_DENIED_MESSAGE,
+                    "intent": "security_refusal",
+                    "model": "authorization_guard",
+                    "sources": [],
+                    "tools": [],
+                    "metadata": {
+                        "source_type": "access_denied",
+                        "reason_code": doc_reason,
+                    },
+                }
+        verdict = evaluate_user_input(
+            user_query,
+            db=db,
+            conversation_id=conversation_id,
+            organization_id=org_id,
+            user_id=user_id,
+        )
         if not verdict.allowed:
             return {
                 "content": verdict.refusal_message or "I can't help with that request.",
@@ -697,11 +1447,55 @@ class AIOrchestrator:
         from app.services.conversation_state_service import handle_stateful_turn, record_displayed_tasks
 
         if not force_rag:
-            stateful = handle_stateful_turn(db, conversation_id, user_query, confirm_action=confirm_action)
+            stateful = handle_stateful_turn(
+                db,
+                conversation_id,
+                user_query,
+                confirm_action=confirm_action,
+                organization_id=org_id,
+                user_id=user_id,
+            )
             if stateful is not None:
                 return stateful
 
-        decision = await self.plan(
+        mem_cmd = memory_manager.handle_memory_command(
+            db,
+            user_id=user_id,
+            organization_id=org_id,
+            user_query=user_query,
+            source_conversation_id=conversation_id,
+        )
+        if mem_cmd is not None:
+            return {
+                "content": mem_cmd["response"],
+                "intent": "memory",
+                "model": "memory_manager",
+                "sources": [],
+                "tools": [],
+                "metadata": {
+                    "query_category": "GENERAL_QUERY",
+                    "source_type": "memory",
+                    **(mem_cmd.get("metadata") or {}),
+                },
+            }
+
+        saved_memories = memory_manager.extract_and_store(
+            db,
+            user_id=user_id,
+            organization_id=org_id,
+            user_message=user_query,
+            source_conversation_id=conversation_id,
+        )
+        mem_ctx = memory_manager.retrieve_relevant(
+            db,
+            user_id=user_id,
+            organization_id=org_id,
+            query=user_query,
+            conversation_id=conversation_id,
+        )
+
+        t_cls = time.perf_counter()
+        route_res = await self.plan_with_classification(
             db,
             user_query,
             use_rag=use_rag,
@@ -709,7 +1503,45 @@ class AIOrchestrator:
             selected_version_id=selected_version_id,
             confirm_action=confirm_action,
             force_rag=force_rag,
+            user_id=user_id,
+            organization_id=org_id,
+            allowed_document_ids=allowed_doc_ids,
+            history=history,
         )
+        cls_ms = round((time.perf_counter() - t_cls) * 1000, 1)
+        decision = route_res.decision
+        cls_dict = _classification_dict(route_res.classification)
+        source_type = route_res.source_type
+
+        if decision.intent == "security_refusal":
+            return {
+                "content": verdict.refusal_message or "I’m sorry, but I don't have permission to provide this information because the request violates our safety and security policies.",
+                "intent": "security_refusal",
+                "model": "security_guard",
+                "sources": [],
+                "tools": [],
+                "metadata": {"classification": cls_dict, "source_type": "security_guard"},
+            }
+
+        if is_member and decision.intent in ("rag", "document_mgmt", "version_compare"):
+            if decision.intent == "document_mgmt":
+                return {
+                    "content": MEMBER_ACCESS_DENIED_MESSAGE,
+                    "intent": "security_refusal",
+                    "model": "authorization_guard",
+                    "sources": [],
+                    "tools": [],
+                    "metadata": {"source_type": "access_denied", "reason_code": "org_doc_list_denied"},
+                }
+            if not assigned_doc_id:
+                return {
+                    "content": MEMBER_NO_ASSIGNED_DOC_MESSAGE,
+                    "intent": "rag" if decision.intent == "rag" else "security_refusal",
+                    "model": None,
+                    "sources": [],
+                    "tools": [],
+                    "metadata": {"source_type": "documents", "rag_status": "no_assigned_document"},
+                }
 
         if decision.intent == "clarification":
             return {
@@ -718,18 +1550,32 @@ class AIOrchestrator:
                 "model": "router",
                 "sources": [],
                 "tools": [],
-                "metadata": {"router_source": decision.router_source},
+                "metadata": {
+                    "router_source": decision.router_source,
+                    "classification": cls_dict,
+                    "source_type": source_type,
+                },
             }
 
         if decision.intent == "version_compare":
-            diff, markdown_text = _resolve_compare_request(db, user_query, document_ids=document_ids)
+            diff, markdown_text = _resolve_compare_request(
+                db,
+                user_query,
+                document_ids=document_ids,
+                organization_id=org_id,
+                allowed_document_ids=allowed_doc_ids,
+            )
             return {
                 "content": markdown_text,
                 "intent": "version_compare",
                 "model": "version_diff",
                 "sources": [],
                 "tools": [],
-                "metadata": {"version_diff": diff} if diff else {},
+                "metadata": {
+                    "classification": cls_dict,
+                    "source_type": "documents",
+                    **({"version_diff": diff} if diff else {}),
+                },
             }
 
         if decision.requires_confirmation:
@@ -743,64 +1589,148 @@ class AIOrchestrator:
                     "requires_confirmation": True,
                     "pending_query": user_query,
                     "router_source": decision.router_source,
+                    "classification": cls_dict,
+                    "source_type": source_type,
                 },
             }
 
-        if decision.intent == "rag":
-            val = rag_service.validate_selected_document(
+        tool_results: list[ToolExecutionSummary] = []
+        sources: list[SourceReference] = []
+        chunk_texts: list[str] = []
+        rag_meta: dict[str, Any] = {}
+
+        if decision.intent == "rag" and not document_ids:
+            t_glob = time.perf_counter()
+            ver_num_arg = None
+            for tc in decision.tool_calls:
+                if tc.tool_name == "document_retrieval" and tc.arguments.get("version_number"):
+                    ver_num_arg = tc.arguments["version_number"]
+            ok, sources, chunk_texts, rag_meta, err_msg = self._run_global_retrieval(
                 db,
-                document_ids=document_ids,
-                version_id=selected_version_id,
+                user_query,
+                version_number=ver_num_arg,
+                conversation_id=conversation_id,
+                user_id=user_id,
+                organization_id=org_id,
+                allowed_document_ids=allowed_doc_ids,
+                god_mode=god_mode,
             )
-            if not val["valid"]:
-                reason = val["reason"]
-                err_msg = (
-                    DOCUMENT_NOT_INDEXED_MESSAGE
-                    if reason in ("document_not_indexed", "no_indexed_embeddings")
-                    else NO_CONTEXT_MESSAGE
-                )
+            glob_ms = (time.perf_counter() - t_glob) * 1000
+            tool_summary = ToolExecutionSummary(
+                tool_name="document_retrieval",
+                arguments={"question": user_query, "scope": "global_all_documents"},
+                success=not rag_meta.get("retrieval_error", False),
+                summary=(
+                    f"Searched {rag_meta.get('documents_searched', 0)} document(s); "
+                    f"found {len(sources)} relevant passage(s)."
+                    if ok
+                    else err_msg[:200]
+                ),
+                data={
+                    "documents_searched": rag_meta.get("documents_searched", 0),
+                    "contributing_documents": rag_meta.get("contributing_documents", []),
+                    "top_similarity": rag_meta.get("retrieval_confidence"),
+                },
+                error=err_msg if rag_meta.get("retrieval_error") else None,
+                duration_ms=round(glob_ms, 1),
+                transport="global_rag",
+            )
+            _log_tool_execution(db, conversation_id, tool_summary, organization_id=org_id, user_id=user_id)
+            tool_results.append(tool_summary)
+            if not ok:
                 return {
                     "content": err_msg,
                     "intent": "rag",
                     "model": None,
                     "sources": [],
-                    "tools": [],
+                    "tools": tool_results,
                     "metadata": {
                         "router_source": decision.router_source,
-                        "found_relevant_context": False,
-                        "rag_status": reason,
+                        "classification": cls_dict,
+                        **rag_meta,
                     },
                 }
+        else:
+            if decision.intent == "rag":
+                val = rag_service.validate_selected_document(
+                    db,
+                    document_ids=document_ids,
+                    version_id=selected_version_id,
+                    organization_id=org_id,
+                )
+                if not val["valid"]:
+                    reason = val["reason"]
+                    err_msg = (
+                        DOCUMENT_NOT_INDEXED_MESSAGE
+                        if reason in ("document_not_indexed", "no_indexed_embeddings")
+                        else NO_CONTEXT_MESSAGE
+                    )
+                    return {
+                        "content": err_msg,
+                        "intent": "rag",
+                        "model": None,
+                        "sources": [],
+                        "tools": [],
+                        "metadata": {
+                            "router_source": decision.router_source,
+                            "classification": cls_dict,
+                            "source_type": "documents",
+                            "citations": [],
+                            "found_relevant_context": False,
+                            "rag_status": reason,
+                        },
+                    }
 
-        tool_results: list[ToolExecutionSummary] = []
-        for tc in decision.tool_calls:
-            summary = await self.execute_tool_call(
-                db,
-                tc,
-                conversation_id=conversation_id,
-                document_ids=document_ids,
-                selected_version_id=selected_version_id,
-            )
-            if summary.tool_name == "task_management" and summary.success and summary.data:
-                shown = summary.data.get("tasks") or summary.data.get("matches")
-                if shown:
-                    record_displayed_tasks(db, conversation_id, shown)
-            tool_results.append(summary)
+            for tc in decision.tool_calls:
+                summary = await self.execute_tool_call(
+                    db,
+                    tc,
+                    conversation_id=conversation_id,
+                    document_ids=document_ids,
+                    selected_version_id=selected_version_id,
+                    user_id=user_id,
+                    organization_id=org_id,
+                    is_admin=(tenant_ctx.is_admin if tenant_ctx is not None else None),
+                    assigned_document_id=assigned_doc_id,
+                    assigned_document_ids=allowed_doc_ids,
+                )
+                if summary.tool_name == "task_management" and summary.success and summary.data:
+                    shown = summary.data.get("tasks") or summary.data.get("matches")
+                    if shown:
+                        record_displayed_tasks(db, conversation_id, shown)
+                tool_results.append(summary)
 
-        sources, chunk_texts = self._extract_rag_sources(tool_results)
-        if decision.intent == "rag" and not sources:
-            return {
-                "content": NO_CONTEXT_MESSAGE,
-                "intent": "rag",
-                "model": None,
-                "sources": [],
-                "tools": tool_results,
-                "metadata": {
-                    "router_source": decision.router_source,
-                    "found_relevant_context": False,
-                    "rag_status": "insufficient_evidence",
-                },
-            }
+            sources, chunk_texts = self._extract_rag_sources(tool_results)
+            if decision.intent == "rag" and not sources:
+                retrieval_failed = any(
+                    t.tool_name == "document_retrieval" and not t.success for t in tool_results
+                )
+                empty_msg = GLOBAL_RETRIEVAL_ERROR_MESSAGE if retrieval_failed else NO_CONTEXT_MESSAGE
+                status_tag = "retrieval_error" if retrieval_failed else "insufficient_evidence"
+                return {
+                    "content": empty_msg,
+                    "intent": "rag",
+                    "model": None,
+                    "sources": [],
+                    "tools": tool_results,
+                    "metadata": {
+                        "router_source": decision.router_source,
+                        "classification": cls_dict,
+                        "source_type": "documents",
+                        "citations": [],
+                        "found_relevant_context": False,
+                        "rag_status": status_tag,
+                    },
+                }
+            if decision.intent == "rag" and sources:
+                rag_meta = {
+                    "found_relevant_context": True,
+                    "rag_status": "answered_from_document",
+                    "source_type": "documents",
+                    "citations": _build_verified_citations(sources),
+                    "retrieval_confidence": round(sources[0].score, 4),
+                    "contributing_documents": list({s.filename for s in sources}),
+                }
 
         if decision.intent == "rag" and sources:
             logger.info(
@@ -810,27 +1740,49 @@ class AIOrchestrator:
                 sum(len(t) for t in chunk_texts),
             )
             t_gen = time.perf_counter()
-            messages = build_rag_messages(user_query, sources, chunk_texts, history=history)
+            messages = build_rag_messages(
+                user_query,
+                sources,
+                chunk_texts,
+                history=history,
+                god_mode=god_mode,
+                memory_context=mem_ctx.context_block,
+            )
             answer = await llm_service.chat(messages, temperature=0.2)
+            out_check = output_security_guard.validate(
+                answer or NO_CONTEXT_MESSAGE,
+                sources=sources,
+                is_rag=True,
+                db=db,
+                conversation_id=conversation_id,
+                organization_id=org_id,
+                user_id=user_id,
+            )
             model_used = llm_service.model
             logger.info(
                 "rag_answer_generated conversation_id=%s model=%s source_count=%d answer_chars=%d duration_ms=%.1f",
                 conversation_id,
                 model_used,
                 len(sources),
-                len(answer or ""),
+                len(out_check.content),
                 (time.perf_counter() - t_gen) * 1000,
             )
             return {
-                "content": redact_secrets(answer or NO_CONTEXT_MESSAGE),
+                "content": out_check.content,
                 "intent": "rag",
                 "model": model_used,
                 "sources": sources,
                 "tools": tool_results,
                 "metadata": {
                     "router_source": decision.router_source,
-                    "found_relevant_context": True,
-                    "rag_status": "answered_from_document",
+                    "classification": cls_dict,
+                    "query_category": cls_dict["category"],
+                    "classification_ms": cls_ms,
+                    "memory_ms": round(mem_ctx.latency_ms, 1),
+                    "memory_used_count": len(mem_ctx.memories),
+                    **({"saved_memories": saved_memories} if saved_memories else {}),
+                    **({"output_flags": out_check.flags} if out_check.flags else {}),
+                    **rag_meta,
                 },
             }
         elif tool_results:
@@ -848,17 +1800,40 @@ class AIOrchestrator:
                 answer = _format_deterministic_tool_response(tool_results)
                 model_used = f"mcp:{mcp_client.transport}"
         else:
-            messages = build_general_messages(user_query, history=history)
+            messages = build_general_messages(
+                user_query,
+                history=history,
+                memory_context=mem_ctx.context_block,
+            )
             answer = await llm_service.chat(messages)
             model_used = llm_service.model
 
+        out_check = output_security_guard.validate(
+            answer,
+            sources=sources,
+            is_rag=False,
+            db=db,
+            conversation_id=conversation_id,
+            organization_id=org_id,
+            user_id=user_id,
+        )
         return {
-            "content": redact_secrets(answer),
+            "content": out_check.content,
             "intent": decision.intent,
             "model": model_used,
             "sources": sources,
             "tools": tool_results,
-            "metadata": {"router_source": decision.router_source},
+            "metadata": {
+                "router_source": decision.router_source,
+                "classification": cls_dict,
+                "query_category": cls_dict["category"],
+                "source_type": source_type,
+                "classification_ms": cls_ms,
+                "memory_ms": round(mem_ctx.latency_ms, 1),
+                "memory_used_count": len(mem_ctx.memories),
+                **({"saved_memories": saved_memories} if saved_memories else {}),
+                **({"output_flags": out_check.flags} if out_check.flags else {}),
+            },
         }
 
 

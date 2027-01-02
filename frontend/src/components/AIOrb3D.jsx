@@ -34,13 +34,13 @@ export function AIOrb3D({ size = 140, active = false, className = '' }) {
     const group = new THREE.Group();
     scene.add(group);
 
-    // Core glowing icosahedron wireframe
+    // Core glowing icosahedron wireframe (Nexora AI cyan / violet palette)
     const icoGeo = new THREE.IcosahedronGeometry(0.92, 2);
     const wireMat = new THREE.MeshBasicMaterial({
-      color: active ? 0x22d3ee : 0x818cf8,
+      color: active ? 0x01e5d4 : 0x5886c1,
       wireframe: true,
       transparent: true,
-      opacity: 0.72,
+      opacity: 0.78,
     });
     const wireMesh = new THREE.Mesh(icoGeo, wireMat);
     group.add(wireMesh);
@@ -48,9 +48,9 @@ export function AIOrb3D({ size = 140, active = false, className = '' }) {
     // Inner translucent core
     const coreGeo = new THREE.SphereGeometry(0.62, 24, 24);
     const coreMat = new THREE.MeshBasicMaterial({
-      color: active ? 0x6366f1 : 0x4f46e5,
+      color: active ? 0x01e5d4 : 0x774dc9,
       transparent: true,
-      opacity: 0.35,
+      opacity: 0.34,
     });
     const coreMesh = new THREE.Mesh(coreGeo, coreMat);
     group.add(coreMesh);
@@ -68,7 +68,7 @@ export function AIOrb3D({ size = 140, active = false, className = '' }) {
     const ringGeo = new THREE.BufferGeometry();
     ringGeo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
     const ringMat = new THREE.PointsMaterial({
-      color: active ? 0x38bdf8 : 0xa5b4fc,
+      color: active ? 0x01e5d4 : 0x9061f9,
       size: 0.055,
       transparent: true,
       opacity: 0.9,

@@ -159,16 +159,37 @@ def handle_stateful_turn(
     user_query: str,
     *,
     confirm_action: bool = False,
+    organization_id: str | None = None,
+    user_id: str | None = None,
 ) -> dict[str, Any] | None:
     """Intercept multi-turn task flows, confirmations, and ordinal follow-ups BEFORE routing.
 
     Returns a complete assistant response dict if handled deterministically, else None.
+    Strictly scoped to the authenticated user & organization when provided.
     """
     if not conversation_id:
         return None
     text = (user_query or "").strip()
     if not text:
         return None
+
+    def _in_scope(t: Task | None) -> bool:
+        if t is None:
+            return False
+        if organization_id is None and user_id is None:
+            return True
+        return t.organization_id == organization_id and t.user_id == user_id
+
+    def _scoped_list() -> list[Task]:
+        rows, _, _ = task_service.list_tasks(db)
+        return [t for t in rows if _in_scope(t)]
+
+    def _scoped_matches(q: str) -> list[Task]:
+        return [t for t in task_service.find_matching_tasks_by_query(db, q) if _in_scope(t)]
+
+    def _scoped_latest() -> Task | None:
+        scoped = _scoped_list()
+        return max(scoped, key=lambda t: t.created_at) if scoped else None
 
     state = get_conv_state(db, conversation_id)
     pending_op = state.get("pending_operation")
@@ -184,7 +205,7 @@ def handle_stateful_turn(
                 clear_pending_state(db, conversation_id)
                 return _build_result("No task was selected for deletion. Please choose a task first.")
             target = db.get(Task, task_id)
-            if target is None:
+            if not _in_scope(target):
                 clear_pending_state(db, conversation_id)
                 return _build_result(f"The task **{task_title}** was already removed.")
             real_title = target.title
@@ -207,13 +228,14 @@ def handle_stateful_turn(
         if ord_idx is not None and last_ids:
             try:
                 picked_id = last_ids[ord_idx]
-                target = db.get(Task, picked_id)
+                cand = db.get(Task, picked_id)
+                target = cand if _in_scope(cand) else None
             except IndexError:
                 return _build_result(f"Please pick a number between 1 and {len(last_ids)}.")
         elif re.search(r"\b(?:latest|last|newest)\b", text, re.I):
-            target = task_service.get_latest_task(db)
+            target = _scoped_latest()
         else:
-            matches = task_service.find_matching_tasks_by_query(db, text)
+            matches = _scoped_matches(text)
             if len(matches) == 1:
                 target = matches[0]
             elif len(matches) > 1:
@@ -268,7 +290,7 @@ def handle_stateful_turn(
             if parsed.get("priority_explicit"):
                 draft["priority"] = parsed["priority"]
             if draft.get("due_date") and draft.get("priority"):
-                return _finalize_task_create(db, conversation_id, draft)
+                return _finalize_task_create(db, conversation_id, draft, organization_id=organization_id, user_id=user_id)
             if not draft.get("due_date"):
                 state["pending_task_draft"] = draft
                 state["pending_step"] = "awaiting_due_date"
@@ -292,7 +314,7 @@ def handle_stateful_turn(
                     )
                 draft["due_date"] = parsed_due.isoformat()
             if draft.get("priority"):
-                return _finalize_task_create(db, conversation_id, draft)
+                return _finalize_task_create(db, conversation_id, draft, organization_id=organization_id, user_id=user_id)
             state["pending_task_draft"] = draft
             state["pending_step"] = "awaiting_priority"
             save_conv_state(db, conversation_id, state)
@@ -306,7 +328,7 @@ def handle_stateful_turn(
                 else:
                     return _build_result("Please choose a priority: **High**, **Medium**, or **Low**.")
             draft["priority"] = prio
-            return _finalize_task_create(db, conversation_id, draft)
+            return _finalize_task_create(db, conversation_id, draft, organization_id=organization_id, user_id=user_id)
 
     # ---- 4. Fresh Commands that Initiate Stateful Flows ----
     ci = classify_intent(text)
@@ -317,7 +339,7 @@ def handle_stateful_turn(
         if m_nat_del:
             cand = m_nat_del.group(1).strip()
             if cand and not re.search(r"\b(?:document|pdf|docx|file|chat|conversation|history|message)\b", cand, re.I):
-                if task_service.find_matching_tasks_by_query(db, cand):
+                if _scoped_matches(cand):
                     ci.intent = INTENT_TASK_DELETE
                     ci.entities = {"mode": "query", "query": cand}
 
@@ -334,7 +356,7 @@ def handle_stateful_turn(
     if ci.intent == INTENT_TASK_DELETE:
         mode = ci.entities.get("mode")
         if mode == "latest":
-            latest = task_service.get_latest_task(db)
+            latest = _scoped_latest()
             if latest is None:
                 clear_pending_state(db, conversation_id)
                 return _build_result("You don't have any tasks yet.")
@@ -361,7 +383,8 @@ def handle_stateful_turn(
             idx = int(ci.entities["index"])
             try:
                 picked_id = last_ids[idx]
-                target = db.get(Task, picked_id)
+                cand = db.get(Task, picked_id)
+                target = cand if _in_scope(cand) else None
             except IndexError:
                 return _build_result(f"I couldn't find task #{idx + 1} in the last list ({len(last_ids)} tasks shown).")
             if target is None:
@@ -385,7 +408,7 @@ def handle_stateful_turn(
             )
 
         if mode == "list_all":
-            tasks, _, _ = task_service.list_tasks(db)
+            tasks = _scoped_list()
             if not tasks:
                 clear_pending_state(db, conversation_id)
                 return _build_result("You don't have any tasks yet.")
@@ -406,9 +429,9 @@ def handle_stateful_turn(
 
         if mode == "query":
             q = ci.entities.get("query", "")
-            matches = task_service.find_matching_tasks_by_query(db, q)
+            matches = _scoped_matches(q)
             if not matches:
-                all_tasks, _, _ = task_service.list_tasks(db)
+                all_tasks = _scoped_list()
                 if not all_tasks:
                     return _build_result("You don't have any tasks yet.")
                 serialized = [task_service.serialize_task(t) for t in all_tasks]
@@ -463,7 +486,14 @@ def handle_stateful_turn(
     return None
 
 
-def _finalize_task_create(db: Session, conversation_id: str, draft: dict[str, Any]) -> dict[str, Any]:
+def _finalize_task_create(
+    db: Session,
+    conversation_id: str,
+    draft: dict[str, Any],
+    *,
+    organization_id: str | None = None,
+    user_id: str | None = None,
+) -> dict[str, Any]:
     from datetime import date as _date
 
     due_val = None
@@ -484,6 +514,12 @@ def _finalize_task_create(db: Session, conversation_id: str, draft: dict[str, An
             due_date=due_val,
         ),
     )
+    if organization_id is not None or user_id is not None:
+        created.organization_id = organization_id
+        created.user_id = user_id
+        db.add(created)
+        db.commit()
+        db.refresh(created)
     clear_pending_state(db, conversation_id, keep_task_list=False)
     due_line = f"\n- **Due date:** {created.due_date.isoformat()}" if created.due_date else "\n- **Due date:** Not set"
     msg = (

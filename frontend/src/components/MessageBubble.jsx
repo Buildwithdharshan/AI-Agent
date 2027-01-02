@@ -38,68 +38,118 @@ export function MessageBubble({
   const versionDiff = message.metadata_json?.version_diff;
   const needsConfirm = message.metadata_json?.requires_confirmation && message.metadata_json?.pending_query;
   const isSafetyRefusal = message.intent === 'security_refusal';
+  const sourceType = message.metadata_json?.source_type;
+  const retrievalConfidence = message.metadata_json?.retrieval_confidence;
+
+  const SOURCE_BADGE = {
+    documents: {
+      label:
+        message.metadata_json?.rag_status === 'answered_from_document'
+          ? 'Documents (Global RAG)'
+          : message.metadata_json?.rag_status === 'retrieval_error'
+            ? 'Document Retrieval Error'
+            : 'Documents',
+      cls: 'bg-[#01e5d4]/14 text-teal-800 dark:text-[#5eead4]',
+    },
+    general_ai: {
+      label: 'General AI (Qwen)',
+      cls: 'bg-[#5886c1]/16 text-blue-800 dark:text-[#93c5fd]',
+    },
+    tasks: {
+      label: 'Task Agent',
+      cls: 'bg-[#8b5cf6]/16 text-violet-800 dark:text-[#d8b4fe]',
+    },
+    calculator: {
+      label: 'Calculator',
+      cls: 'bg-[#01e5d4]/14 text-teal-800 dark:text-[#5eead4]',
+    },
+    weather: {
+      label: 'Live Weather',
+      cls: 'bg-[#5886c1]/16 text-blue-800 dark:text-[#93c5fd]',
+    },
+    security_guard: {
+      label: 'Safety Guard',
+      cls: 'bg-amber-500/16 text-amber-800 dark:text-amber-300',
+    },
+    unsupported: {
+      label: 'Unsupported Action',
+      cls: 'bg-slate-500/14 text-slate-700 dark:text-slate-300',
+    },
+    clarification: {
+      label: 'Clarification',
+      cls: 'bg-[#8b5cf6]/16 text-violet-800 dark:text-[#d8b4fe]',
+    },
+  };
+  const activeSourceBadge = !isUser && sourceType ? SOURCE_BADGE[sourceType] : null;
 
   return (
-    <div className={`flex gap-3 animate-fade-in ${isUser ? 'justify-end' : 'justify-start'}`}>
+    <div className={`flex gap-3.5 animate-fade-in ${isUser ? 'justify-end' : 'justify-start'}`}>
       {!isUser && (
         <div
-          className={`mt-1 flex h-8 w-8 shrink-0 items-center justify-center rounded-xl text-white shadow-sm ${
+          className={`mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-xl ${
             isSafetyRefusal
-              ? 'bg-gradient-to-br from-amber-500 to-orange-600'
-              : 'bg-gradient-to-br from-indigo-500 to-violet-600'
+              ? 'bg-gradient-to-br from-amber-400 to-orange-500 text-white shadow-[0_8px_22px_-8px_rgba(245,158,11,0.55)]'
+              : 'bg-[#040d27] text-[#01e5d4] shadow-[0_6px_20px_-6px_rgba(1,229,212,0.52),inset_0_1px_0_rgba(200,235,255,0.16)]'
           }`}
         >
           {isSafetyRefusal ? <ShieldCheck className="h-4 w-4" /> : <Bot className="h-4 w-4" />}
         </div>
       )}
 
-      <div className={`max-w-[88%] sm:max-w-[80%] space-y-2 ${isUser ? 'items-end' : 'items-start'}`}>
+      <div className={`min-w-0 ${isUser ? 'max-w-[85%] sm:max-w-[75%] items-end' : 'max-w-[90%] sm:max-w-[84%] items-start flex-1'} space-y-2.5`}>
         {!isUser && tools.length > 0 && <ToolStatusBar tools={tools} />}
 
-        <div
-          className={`rounded-2xl px-4 py-3 text-sm shadow-sm ${
-            isUser
-              ? 'bg-indigo-600 text-white rounded-br-md'
-              : message.isError
-                ? 'border border-rose-200 dark:border-rose-900 bg-rose-50 dark:bg-rose-950/40 text-rose-800 dark:text-rose-200 rounded-bl-md'
-                : isSafetyRefusal
-                  ? 'border border-amber-200 dark:border-amber-900/70 bg-amber-50/70 dark:bg-amber-950/30 text-amber-900 dark:text-amber-100 rounded-bl-md'
-                  : 'border border-slate-200/80 dark:border-slate-800 bg-white dark:bg-slate-900 text-slate-800 dark:text-slate-100 rounded-bl-md'
-          }`}
-        >
-          {isUser ? (
-            <p className="whitespace-pre-wrap leading-relaxed">{message.content}</p>
-          ) : (
-            <>
-              {message.content ? (
-                <div className="markdown-body">
-                  <ReactMarkdown remarkPlugins={[remarkGfm]} rehypePlugins={[rehypeHighlight]}>
-                    {message.content}
-                  </ReactMarkdown>
-                </div>
-              ) : message.streaming ? (
-                <span className="inline-flex items-center gap-1.5 text-slate-400">
-                  <span className="h-2 w-2 rounded-full bg-indigo-500 animate-pulse-soft" />
-                  <span className="h-2 w-2 rounded-full bg-indigo-500 animate-pulse-soft [animation-delay:0.2s]" />
-                  <span className="h-2 w-2 rounded-full bg-indigo-500 animate-pulse-soft [animation-delay:0.4s]" />
-                </span>
-              ) : null}
+        {isUser ? (
+          <div className="rounded-3xl rounded-br-lg bg-gradient-to-br from-[#0d7c98]/90 via-[#3b5aa8]/88 to-[#6d3fd1]/88 backdrop-blur-md px-5 py-3 text-[14.5px] leading-relaxed text-white shadow-[0_14px_32px_-12px_rgba(1,180,212,0.34),0_6px_20px_-10px_rgba(119,77,201,0.36),inset_0_1px_0_rgba(255,255,255,0.22)]">
+            <p className="whitespace-pre-wrap">{message.content}</p>
+          </div>
+        ) : message.isError ? (
+          <div className="glass-alert-error rounded-2xl rounded-bl-md px-4 py-3 text-sm text-rose-800 dark:text-rose-200">
+            <div className="markdown-body">
+              <ReactMarkdown remarkPlugins={[remarkGfm]} rehypePlugins={[rehypeHighlight]}>
+                {message.content}
+              </ReactMarkdown>
+            </div>
+          </div>
+        ) : isSafetyRefusal ? (
+          <div className="glass-alert-warning rounded-2xl rounded-bl-md px-4 py-3 text-sm text-amber-900 dark:text-amber-100">
+            <div className="markdown-body">
+              <ReactMarkdown remarkPlugins={[remarkGfm]} rehypePlugins={[rehypeHighlight]}>
+                {message.content}
+              </ReactMarkdown>
+            </div>
+          </div>
+        ) : (
+          /* Clean, borderless editorial typography for AI responses */
+          <div className="py-1 text-[14.5px] text-slate-800 dark:text-[#e6edf7]">
+            {message.content ? (
+              <div className="markdown-body">
+                <ReactMarkdown remarkPlugins={[remarkGfm]} rehypePlugins={[rehypeHighlight]}>
+                  {message.content}
+                </ReactMarkdown>
+              </div>
+            ) : message.streaming ? (
+              <span className="inline-flex items-center gap-1.5 py-2 text-slate-400">
+                <span className="h-2 w-2 rounded-full bg-[#01e5d4] animate-pulse-soft" />
+                <span className="h-2 w-2 rounded-full bg-[#5886c1] animate-pulse-soft [animation-delay:0.2s]" />
+                <span className="h-2 w-2 rounded-full bg-[#8b5cf6] animate-pulse-soft [animation-delay:0.4s]" />
+              </span>
+            ) : null}
 
-              {message.streaming && message.content && (
-                <span className="inline-block ml-1 h-4 w-1.5 bg-indigo-500 align-middle animate-pulse" />
-              )}
-            </>
-          )}
-        </div>
+            {message.streaming && message.content && (
+              <span className="inline-block ml-1 h-4 w-1.5 rounded-full bg-[#01e5d4] align-middle animate-pulse" />
+            )}
+          </div>
+        )}
 
         {!isUser && weatherTool && <WeatherCard weather={weatherTool.data} compact />}
 
         {!isUser && calcTool && (
-          <div className="inline-flex items-center gap-2.5 rounded-xl border border-indigo-200 dark:border-indigo-900/70 bg-indigo-50/70 dark:bg-indigo-950/40 px-3.5 py-2 text-xs">
-            <Calculator className="h-4 w-4 text-indigo-600 dark:text-indigo-400" />
-            <span className="font-mono text-slate-600 dark:text-slate-300">{calcTool.data.expression}</span>
+          <div className="glass-card inline-flex items-center gap-2.5 rounded-2xl px-4 py-2.5 text-xs">
+            <Calculator className="h-4 w-4 text-teal-600 dark:text-[#01e5d4]" />
+            <span className="font-mono text-slate-600 dark:text-[#9cb2d3]">{calcTool.data.expression}</span>
             <span className="text-slate-400">=</span>
-            <span className="font-mono text-sm font-bold text-indigo-700 dark:text-indigo-300">
+            <span className="font-mono text-sm font-bold text-teal-700 dark:text-[#5eead4]">
               {String(calcTool.data.result)}
             </span>
           </div>
@@ -111,10 +161,21 @@ export function MessageBubble({
 
         {!isUser && versionDiff && <VersionDiffView diff={versionDiff} />}
 
-        {!isUser && message.metadata_json?.rag_status === 'answered_from_document' && (
-          <div className="inline-flex items-center gap-1.5 rounded-full bg-emerald-50 dark:bg-emerald-950/50 border border-emerald-200 dark:border-emerald-900 px-2.5 py-0.5 text-[11px] font-medium text-emerald-700 dark:text-emerald-300">
-            <BookOpen className="h-3 w-3" />
-            Answer generated from selected document
+        {!isUser && (activeSourceBadge || message.metadata_json?.rag_status === 'answered_from_document') && (
+          <div className="flex flex-wrap items-center gap-2 pt-0.5">
+            {activeSourceBadge && (
+              <span className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-[10px] font-semibold ${activeSourceBadge.cls}`}>
+                {sourceType === 'documents' && <BookOpen className="h-3 w-3" />}
+                {sourceType === 'security_guard' && <ShieldCheck className="h-3 w-3" />}
+                {activeSourceBadge.label}
+              </span>
+            )}
+            {message.metadata_json?.rag_status === 'answered_from_document' &&
+              typeof retrievalConfidence === 'number' && (
+                <span className="glass-pill inline-flex items-center rounded-full px-2.5 py-1 text-[10px] font-medium text-slate-600 dark:text-[#93c5fd]">
+                  Retrieval similarity: {Math.round(retrievalConfidence * 100)}%
+                </span>
+              )}
           </div>
         )}
 
@@ -123,16 +184,16 @@ export function MessageBubble({
         )}
 
         {!isUser && needsConfirm && onConfirmAction && (
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-2 pt-1">
             <button
               onClick={() => onConfirmAction(message.metadata_json.pending_query)}
-              className="rounded-xl bg-rose-600 px-3.5 py-1.5 text-xs font-medium text-white hover:bg-rose-700 transition shadow-sm"
+              className="rounded-xl bg-rose-500/90 px-4 py-2 text-xs font-semibold text-white shadow-[0_8px_20px_-8px_rgba(244,63,94,0.55)] hover:bg-rose-500 transition"
             >
               Confirm & Delete
             </button>
             <button
               onClick={() => onTaskAction?.('cancel')}
-              className="rounded-xl border border-slate-200 dark:border-slate-700 px-3.5 py-1.5 text-xs font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition"
+              className="glass-btn-secondary rounded-xl px-4 py-2 text-xs font-medium"
             >
               Cancel
             </button>
@@ -140,18 +201,18 @@ export function MessageBubble({
         )}
 
         {!isUser && !message.streaming && message.content && (
-          <div className="flex items-center gap-3 px-1 text-[11px] text-slate-400">
+          <div className="flex items-center gap-3 pt-0.5 text-[11px] text-slate-400 dark:text-[#6c83a6]">
             {message.created_at && (
               <span>
                 {new Date(message.created_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
               </span>
             )}
-            {message.metadata_json?.stopped_early && <span className="text-amber-500">· Stopped</span>}
-            <div className="ml-auto flex items-center gap-2.5">
+            {message.metadata_json?.stopped_early && <span className="text-amber-400">· Stopped</span>}
+            <div className="ml-auto flex items-center gap-1">
               {onRegenerate && (
                 <button
                   onClick={onRegenerate}
-                  className="inline-flex items-center gap-1 hover:text-slate-700 dark:hover:text-slate-200 transition"
+                  className="glass-icon-btn inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px]"
                   title="Try again"
                 >
                   <RotateCcw className="h-3 w-3" /> Regenerate
@@ -159,10 +220,10 @@ export function MessageBubble({
               )}
               <button
                 onClick={handleCopy}
-                className="inline-flex items-center gap-1 hover:text-slate-700 dark:hover:text-slate-200 transition"
+                className="glass-icon-btn inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px]"
                 title="Copy answer"
               >
-                {copied ? <Check className="h-3 w-3 text-emerald-500" /> : <Copy className="h-3 w-3" />}
+                {copied ? <Check className="h-3 w-3 text-emerald-400" /> : <Copy className="h-3 w-3" />}
                 {copied ? 'Copied' : 'Copy'}
               </button>
             </div>
@@ -171,7 +232,7 @@ export function MessageBubble({
       </div>
 
       {isUser && (
-        <div className="mt-1 flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-slate-200 dark:bg-slate-800 text-slate-700 dark:text-slate-200">
+        <div className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-xl glass-card-subtle text-slate-600 dark:text-[#b4c5e0]">
           <User className="h-4 w-4" />
         </div>
       )}

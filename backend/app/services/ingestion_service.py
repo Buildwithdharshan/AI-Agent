@@ -15,7 +15,9 @@ from pathlib import Path
 from typing import Any
 
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
+from sqlalchemy.orm.attributes import flag_modified
 
 from app.core.config import get_settings
 from app.core.exceptions import AppError, NotFoundError, ValidationAppError
@@ -88,18 +90,23 @@ class JobEventBroker:
         self._subscribers: dict[str, list[tuple[asyncio.AbstractEventLoop, asyncio.Queue]]] = {}
         self._active_hashes: set[str] = set()
 
-    def try_acquire_hash(self, file_hash: str) -> bool:
+    def _hash_key(self, file_hash: str, organization_id: str | None = None) -> str:
+        return f"{organization_id or '__global__'}::{file_hash}"
+
+    def try_acquire_hash(self, file_hash: str, organization_id: str | None = None) -> bool:
+        key = self._hash_key(file_hash, organization_id)
         with self._lock:
-            if file_hash in self._active_hashes:
+            if key in self._active_hashes:
                 return False
-            self._active_hashes.add(file_hash)
+            self._active_hashes.add(key)
             return True
 
-    def release_hash(self, file_hash: str | None) -> None:
+    def release_hash(self, file_hash: str | None, organization_id: str | None = None) -> None:
         if not file_hash:
             return
+        key = self._hash_key(file_hash, organization_id)
         with self._lock:
-            self._active_hashes.discard(file_hash)
+            self._active_hashes.discard(key)
 
     def subscribe(self, job_id: str, loop: asyncio.AbstractEventLoop) -> asyncio.Queue:
         q: asyncio.Queue = asyncio.Queue()
@@ -162,7 +169,9 @@ def _update_job_stage(
     error_message: str | None = None,
     result_json: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    stages = list(job.stages_json or _initial_stages())
+    # Deep-copy each stage dict so SQLAlchemy always detects and persists JSON mutations.
+    base_stages = job.stages_json or _initial_stages()
+    stages = [dict(st) for st in base_stages]
     seen_current = False
     order = [k for k, _, _ in PIPELINE_STAGES]
     cur_idx = order.index(stage_key) if stage_key in order else -1
@@ -188,10 +197,12 @@ def _update_job_stage(
     job.progress_percent = max(0, min(100, int(percent)))
     job.message = message
     job.stages_json = stages
+    flag_modified(job, "stages_json")
     if error_message is not None:
         job.error_message = error_message
     if result_json is not None:
         job.result_json = result_json
+        flag_modified(job, "result_json")
     db.add(job)
     db.commit()
     db.refresh(job)
@@ -207,6 +218,64 @@ def _staging_dir() -> Path:
     return d
 
 
+def create_upload_job_from_staged_file(
+    db: Session,
+    *,
+    filename: str,
+    staged_path: Path,
+    file_size_bytes: int,
+    file_hash: str,
+    upload_mode: str = "auto",
+    target_document_id: str | None = None,
+    use_ocr: bool = False,
+    organization_id: str | None = None,
+    created_by_user_id: str | None = None,
+) -> DocumentProcessingJob:
+    """Create a persistent ingestion job from an ALREADY assembled, validated staged file."""
+    safe_name = sanitize_filename(filename)
+    suffix = Path(safe_name).suffix.lower() or ".bin"
+
+    active_stmt = select(DocumentProcessingJob).where(
+        DocumentProcessingJob.file_hash == file_hash,
+        DocumentProcessingJob.status.in_(
+            ["uploading", "processing", "extracting", "chunking", "embedding", "indexing"]
+        ),
+    )
+    if organization_id is not None:
+        active_stmt = active_stmt.where(DocumentProcessingJob.organization_id == organization_id)
+    active_job = db.scalar(active_stmt.order_by(DocumentProcessingJob.created_at.desc()).limit(1))
+    if active_job is not None:
+        staged_path.unlink(missing_ok=True)
+        return active_job
+
+    job = DocumentProcessingJob(
+        organization_id=organization_id,
+        created_by_user_id=created_by_user_id,
+        filename=safe_name,
+        staged_file_path=str(staged_path),
+        file_type=suffix.lstrip(".") if suffix.startswith(".") else None,
+        file_hash=file_hash,
+        status="processing",
+        stage="validating",
+        progress_percent=15,
+        message=f"Assembled {safe_name} ({file_size_bytes} bytes). Starting ingestion...",
+        stages_json=_initial_stages(),
+        use_ocr=use_ocr,
+        upload_mode=upload_mode,
+        target_document_id=target_document_id,
+    )
+    stages = job.stages_json
+    stages[0]["status"] = "completed"
+    stages[0]["detail"] = f"Uploaded & verified {file_size_bytes} bytes"
+    job.stages_json = stages
+
+    db.add(job)
+    db.commit()
+    db.refresh(job)
+    job_broker.publish(job.id, serialize_job(job))
+    return job
+
+
 def create_upload_job(
     db: Session,
     filename: str,
@@ -215,6 +284,8 @@ def create_upload_job(
     upload_mode: str = "auto",
     target_document_id: str | None = None,
     use_ocr: bool = False,
+    organization_id: str | None = None,
+    created_by_user_id: str | None = None,
 ) -> DocumentProcessingJob:
     """Create a persistent job row and save raw bytes to staging for async processing & retries."""
     safe_name = sanitize_filename(filename)
@@ -223,21 +294,23 @@ def create_upload_job(
     staged_path = _staging_dir() / f"{uuid.uuid4().hex}{suffix}"
     staged_path.write_bytes(content)
 
-    # Check if an identical processing job is already running
-    active_job = db.scalar(
-        select(DocumentProcessingJob)
-        .where(
-            DocumentProcessingJob.file_hash == file_hash,
-            DocumentProcessingJob.status.in_(["uploading", "processing", "extracting", "chunking", "embedding", "indexing"]),
-        )
-        .order_by(DocumentProcessingJob.created_at.desc())
-        .limit(1)
+    # Check if an identical processing job is already running IN THIS ORGANIZATION ONLY
+    active_stmt = select(DocumentProcessingJob).where(
+        DocumentProcessingJob.file_hash == file_hash,
+        DocumentProcessingJob.status.in_(["uploading", "processing", "extracting", "chunking", "embedding", "indexing"]),
     )
+    if organization_id is not None:
+        active_stmt = active_stmt.where(DocumentProcessingJob.organization_id == organization_id)
+    else:
+        active_stmt = active_stmt.where(DocumentProcessingJob.organization_id.is_(None))
+    active_job = db.scalar(active_stmt.order_by(DocumentProcessingJob.created_at.desc()).limit(1))
     if active_job is not None:
         staged_path.unlink(missing_ok=True)
         return active_job
 
     job = DocumentProcessingJob(
+        organization_id=organization_id,
+        created_by_user_id=created_by_user_id,
         filename=safe_name,
         staged_file_path=str(staged_path),
         file_type=suffix.lstrip(".") if suffix.startswith(".") else None,
@@ -268,6 +341,7 @@ def execute_ingestion_job(job_id: str) -> None:
     """Run the full real-time ingestion pipeline synchronously (invoked inside a worker thread)."""
     settings = get_settings()
     file_hash_locked: str | None = None
+    org_id_locked: str | None = None
     start_time = time.perf_counter()
 
     with session_scope() as db:
@@ -275,8 +349,9 @@ def execute_ingestion_job(job_id: str) -> None:
         if job is None:
             return
         file_hash_locked = job.file_hash
-        if file_hash_locked and not job_broker.try_acquire_hash(file_hash_locked):
-            # Another thread is already processing this exact file hash
+        org_id_locked = job.organization_id
+        if file_hash_locked and not job_broker.try_acquire_hash(file_hash_locked, org_id_locked):
+            # Another thread is already processing this exact file hash inside THIS organization
             return
 
         try:
@@ -296,17 +371,17 @@ def execute_ingestion_job(job_id: str) -> None:
             db.add(job)
             db.commit()
 
-            # Level 1 exact duplicate short-circuit (unless explicit retry OCR on an existing doc)
+            # Level 1 exact duplicate short-circuit (STRICTLY scoped to organization!)
             if job.upload_mode == "auto":
                 from app.services.version_service import check_exact_file_duplicate
 
-                exact = check_exact_file_duplicate(db, file_hash)
+                exact = check_exact_file_duplicate(db, file_hash, organization_id=job.organization_id)
                 if exact is not None:
                     doc, ver = exact
                     result = {
                         "outcome": "exact_duplicate",
                         "duplicate": True,
-                        "message": "This document has already been uploaded. No duplicate was created.",
+                        "message": "This document already exists in your organization.",
                         "document_id": doc.id,
                         "document_name": doc.document_name or doc.filename,
                         "version_id": ver.id if ver else doc.latest_version_id,
@@ -317,9 +392,11 @@ def execute_ingestion_job(job_id: str) -> None:
                     _update_job_stage(
                         db,
                         job,
-                        "completed",
+                        "failed",
                         100,
                         result["message"],
+                        status_override="failed",
+                        error_message=result["message"],
                         result_json=result,
                     )
                     staged.unlink(missing_ok=True)
@@ -336,7 +413,7 @@ def execute_ingestion_job(job_id: str) -> None:
                 progress_cb=_progress_cb,
             )
 
-            # Level 2 & Level 3 duplicate / version detection (when upload_mode == "auto")
+            # Level 2 & Level 3 duplicate / version detection (STRICTLY scoped to organization!)
             if job.upload_mode == "auto":
                 dup_info = find_similar_or_matching_document(
                     db,
@@ -344,6 +421,7 @@ def execute_ingestion_job(job_id: str) -> None:
                     extracted_text=report.cleaned_text,
                     file_hash=file_hash,
                     content_hash=report.content_hash,
+                    organization_id=job.organization_id,
                 )
                 if dup_info["status"] == "content_duplicate":
                     result = {
@@ -356,9 +434,11 @@ def execute_ingestion_job(job_id: str) -> None:
                     _update_job_stage(
                         db,
                         job,
-                        "completed",
+                        "failed",
                         100,
                         dup_info["message"],
+                        status_override="failed",
+                        error_message=dup_info["message"],
                         result_json=result,
                     )
                     staged.unlink(missing_ok=True)
@@ -452,7 +532,7 @@ def execute_ingestion_job(job_id: str) -> None:
             target_doc: Document | None = None
             if job.upload_mode == "new_version" and job.target_document_id:
                 target_doc = db.get(Document, job.target_document_id)
-                if target_doc is None:
+                if target_doc is None or (job.organization_id is not None and target_doc.organization_id != job.organization_id):
                     raise NotFoundError("Target document for new version was not found.", code="document_not_found")
                 prev_ver = db.get(DocumentVersion, target_doc.latest_version_id) if target_doc.latest_version_id else None
                 next_num = get_next_version_number(db, target_doc.id)
@@ -484,6 +564,8 @@ def execute_ingestion_job(job_id: str) -> None:
             else:
                 next_num = 1
                 doc = Document(
+                    organization_id=job.organization_id,
+                    uploaded_by_user_id=job.created_by_user_id,
                     filename=safe_name,
                     document_name=safe_name,
                     stored_filename=stored_filename,
@@ -516,6 +598,7 @@ def execute_ingestion_job(job_id: str) -> None:
                 db.flush()
 
             ver = DocumentVersion(
+                organization_id=doc.organization_id,
                 document_id=doc.id,
                 version_number=next_num,
                 original_filename=safe_name,
@@ -545,6 +628,7 @@ def execute_ingestion_job(job_id: str) -> None:
 
             for chunk, vec in zip(chunks, vectors):
                 chunk_row = DocumentChunk(
+                    organization_id=doc.organization_id,
                     document_id=doc.id,
                     version_id=ver.id,
                     chunk_index=chunk.chunk_index,
@@ -615,6 +699,30 @@ def execute_ingestion_job(job_id: str) -> None:
             }
             _update_job_stage(db, job, "completed", 100, msg, result_json=result)
             staged.unlink(missing_ok=True)
+        except IntegrityError:
+            # Database unique index caught a simultaneous duplicate upload in the SAME organization
+            try:
+                db.rollback()
+                job = db.get(DocumentProcessingJob, job_id)
+                if job:
+                    dup_msg = "This document already exists in your organization."
+                    _update_job_stage(
+                        db,
+                        job,
+                        "failed",
+                        100,
+                        dup_msg,
+                        status_override="failed",
+                        error_message=dup_msg,
+                        result_json={"outcome": "exact_duplicate", "duplicate": True, "message": dup_msg},
+                    )
+            except Exception:
+                pass
+            try:
+                if staged is not None:
+                    staged.unlink(missing_ok=True)
+            except Exception:
+                pass
         except AppError as exc:
             logger.warning("Ingestion job %s failed (%s): %s", job_id, exc.code, exc.message)
             try:
@@ -638,19 +746,20 @@ def execute_ingestion_job(job_id: str) -> None:
                 db.rollback()
                 job = db.get(DocumentProcessingJob, job_id)
                 if job:
+                    safe_msg = "Document processing failed due to an internal server error. Please try again."
                     _update_job_stage(
                         db,
                         job,
                         "failed",
                         job.progress_percent,
-                        f"Processing failed: {exc}",
+                        safe_msg,
                         status_override="failed",
-                        error_message=str(exc),
+                        error_message=safe_msg,
                     )
             except Exception:
                 pass
         finally:
-            job_broker.release_hash(file_hash_locked)
+            job_broker.release_hash(file_hash_locked, org_id_locked)
 
 
 def launch_ingestion_job_background(job_id: str) -> None:

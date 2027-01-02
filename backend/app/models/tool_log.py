@@ -17,6 +17,18 @@ class ToolExecutionLog(Base, TimestampMixin):
     __tablename__ = "tool_execution_logs"
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid_str)
+    organization_id: Mapped[str | None] = mapped_column(
+        String(36),
+        ForeignKey("organizations.id", ondelete="CASCADE"),
+        nullable=True,
+        index=True,
+    )
+    user_id: Mapped[str | None] = mapped_column(
+        String(36),
+        ForeignKey("users.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
     conversation_id: Mapped[str | None] = mapped_column(
         String(36),
         ForeignKey("conversations.id", ondelete="SET NULL"),

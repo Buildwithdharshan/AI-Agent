@@ -56,8 +56,19 @@ class MCPClient:
                 logger.warning("MCP stdio list_tools failed (%s); falling back to static registry.", exc)
         return get_tool_specs()
 
-    async def call_tool(self, tool_name: str, arguments: dict[str, Any]) -> ToolExecutionSummary:
-        """Invoke an MCP tool with validated arguments and return a consistent execution summary."""
+    async def call_tool(
+        self,
+        tool_name: str,
+        arguments: dict[str, Any],
+        *,
+        context: dict[str, Any] | None = None,
+    ) -> ToolExecutionSummary:
+        """Invoke an MCP tool with validated arguments and server-trusted tenant context.
+
+        NOTE: `context` (`organization_id`, `user_id`, `is_admin`, `assigned_document_id`)
+        is passed out-of-band in JSON-RPC params, never inside user/model `arguments`, so
+        neither prompts nor the LLM can spoof identity or tenant scope.
+        """
         start = time.perf_counter()
         # Run document_retrieval and weather_lookup in-process so they reuse warm
         # embedding models and geocoding/weather TTL caches without subprocess startup overhead.
@@ -68,10 +79,10 @@ class MCPClient:
 
         if effective_transport == "stdio":
             try:
-                resp = await self._send_stdio_request(
-                    "tools/call",
-                    {"name": tool_name, "arguments": arguments},
-                )
+                rpc_params: dict[str, Any] = {"name": tool_name, "arguments": arguments}
+                if context is not None:
+                    rpc_params["_context"] = context
+                resp = await self._send_stdio_request("tools/call", rpc_params)
                 duration_ms = round((time.perf_counter() - start) * 1000, 2)
                 if "error" in resp:
                     err_msg = resp["error"].get("message", "MCP protocol error")
@@ -117,7 +128,7 @@ class MCPClient:
 
         # In-process MCP dispatch (uses the exact same validation & handlers as stdio server)
         try:
-            outcome = await dispatch_mcp_tool(tool_name, arguments)
+            outcome = await dispatch_mcp_tool(tool_name, arguments, context=context)
             duration_ms = round((time.perf_counter() - start) * 1000, 2)
             return ToolExecutionSummary(
                 tool_name=tool_name,

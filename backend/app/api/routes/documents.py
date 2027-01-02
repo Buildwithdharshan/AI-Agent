@@ -13,9 +13,15 @@ from pydantic import BaseModel
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.api.deps import get_db
+from app.api.deps import TenantContext, check_permission, get_db, get_optional_tenant_context
 from app.core.config import get_settings
-from app.core.exceptions import NotFoundError, ValidationAppError
+from app.core.exceptions import DuplicateDocumentError, NotFoundError, ValidationAppError
+from app.core.permissions import (
+    PERM_DOCUMENT_DELETE,
+    PERM_DOCUMENT_UPLOAD,
+    PERM_DOCUMENT_VIEW_ALL,
+)
+from app.services.auth_service import ForbiddenError, audit_log_service, document_assignment_service
 from app.models.conversation import Conversation, Message
 from app.models.document import (
     Document,
@@ -67,21 +73,72 @@ def _derive_title(text: str) -> str:
     return (clean[:57].rstrip() + "...") if len(clean) > 60 else (clean or "New Document Chat")
 
 
-async def _handle_upload(file: UploadFile, db: Session) -> DocumentUploadResponse:
+def _assert_doc_access(db: Session, document_id: str, ctx: TenantContext | None) -> Document:
+    doc = db.get(Document, document_id)
+    if doc is None:
+        raise NotFoundError(f"Document '{document_id}' not found.", code="document_not_found")
+    if ctx is None:
+        return doc
+    if doc.organization_id != ctx.organization_id:
+        raise NotFoundError(f"Document '{document_id}' not found.", code="document_not_found")
+    if not ctx.is_admin:
+        assigned_ids = document_assignment_service.get_assigned_document_ids(db, ctx.organization_id, ctx.user_id)
+        if doc.id not in assigned_ids:
+            # Never leak existence or metadata of another member's or unassigned document
+            raise ForbiddenError("I don't have access to that document. Please contact your organization administrator.", code="document_access_denied")
+    return doc
+
+
+def _member_allowed_doc_ids(db: Session, ctx: TenantContext | None) -> list[str] | None:
+    if ctx is None or ctx.is_admin or ctx.has_permission(PERM_DOCUMENT_VIEW_ALL):
+        return None
+    return document_assignment_service.get_assigned_document_ids(db, ctx.organization_id, ctx.user_id)
+
+
+async def _handle_upload(file: UploadFile, db: Session, ctx: TenantContext | None = None) -> DocumentUploadResponse:
+    check_permission(ctx, PERM_DOCUMENT_UPLOAD)
     content = await file.read()
-    doc, duplicate = rag_service.ingest_document(db, filename=file.filename or "document", content=content)
-    ocr_caps = get_ocr_capabilities()
+    doc, duplicate = rag_service.ingest_document(
+        db,
+        filename=file.filename or "document",
+        content=content,
+        organization_id=ctx.organization_id if ctx else None,
+        uploaded_by_user_id=ctx.user_id if ctx else None,
+    )
     if duplicate:
-        msg = "This document has already been uploaded. No duplicate was created."
-    else:
-        msg = "Your document is ready! You can now ask questions about it."
+        if ctx is not None:
+            audit_log_service.record(
+                db,
+                action="document.duplicate_rejected",
+                organization_id=ctx.organization_id,
+                actor_user_id=ctx.user_id,
+                resource_type="document",
+                resource_id=doc.id,
+                status="denied",
+                details={"filename": file.filename or "document"},
+            )
+        raise DuplicateDocumentError(
+            "This document already exists in your organization.",
+            code="duplicate_document",
+        )
+    if ctx is not None:
+        audit_log_service.record(
+            db,
+            action="document.uploaded",
+            organization_id=ctx.organization_id,
+            actor_user_id=ctx.user_id,
+            resource_type="document",
+            resource_id=doc.id,
+            details={"filename": doc.filename, "duplicate": False},
+        )
+    ocr_caps = get_ocr_capabilities()
     return DocumentUploadResponse(
         document=DocumentOut.model_validate(doc),
         embedding_model=embedding_service.model_name,
         embedding_dimension=embedding_service.dimension,
-        duplicate=duplicate,
+        duplicate=False,
         ocr_available=ocr_caps["ocr_ready"],
-        message=msg,
+        message="Your document is ready! You can now ask questions about it.",
     )
 
 
@@ -93,9 +150,13 @@ async def upload_document_async(
     mode: str = Form(default="auto"),
     target_document_id: str | None = Form(default=None),
     use_ocr: bool = Form(default=False),
+    ctx: TenantContext | None = Depends(get_optional_tenant_context),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     """Accept a document upload immediately and stream live backend processing stages via SSE."""
+    check_permission(ctx, PERM_DOCUMENT_UPLOAD)
+    if target_document_id and ctx is not None:
+        _assert_doc_access(db, target_document_id, ctx)
     content = await file.read()
     if mode not in ("auto", "new_version", "new_document"):
         raise ValidationAppError("Invalid upload mode.", code="invalid_upload_mode")
@@ -107,6 +168,8 @@ async def upload_document_async(
         upload_mode=mode,
         target_document_id=target_document_id,
         use_ocr=use_ocr,
+        organization_id=ctx.organization_id if ctx is not None else None,
+        created_by_user_id=ctx.user_id if ctx is not None else None,
     )
     launch_ingestion_job_background(job.id)
     return {"job": serialize_job(job)}
@@ -115,32 +178,42 @@ async def upload_document_async(
 @router.get("/documents/jobs")
 def list_processing_jobs(
     limit: int = Query(default=20, ge=1, le=100),
+    ctx: TenantContext | None = Depends(get_optional_tenant_context),
     db: Session = Depends(get_db),
 ) -> list[dict[str, Any]]:
-    jobs = list(
-        db.scalars(
-            select(DocumentProcessingJob)
-            .order_by(DocumentProcessingJob.created_at.desc())
-            .limit(limit)
-        ).all()
-    )
+    stmt = select(DocumentProcessingJob).order_by(DocumentProcessingJob.created_at.desc()).limit(limit)
+    if ctx is not None:
+        check_permission(ctx, PERM_DOCUMENT_UPLOAD)
+        stmt = stmt.where(DocumentProcessingJob.organization_id == ctx.organization_id)
+    jobs = list(db.scalars(stmt).all())
     return [serialize_job(j) for j in jobs]
 
 
 @router.get("/documents/jobs/{job_id}")
-def get_processing_job(job_id: str, db: Session = Depends(get_db)) -> dict[str, Any]:
+def get_processing_job(
+    job_id: str,
+    ctx: TenantContext | None = Depends(get_optional_tenant_context),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    check_permission(ctx, PERM_DOCUMENT_UPLOAD)
     job = db.get(DocumentProcessingJob, job_id)
-    if job is None:
+    if job is None or (ctx is not None and job.organization_id != ctx.organization_id):
         raise NotFoundError(f"Processing job '{job_id}' not found.", code="job_not_found")
     return serialize_job(job)
 
 
 @router.get("/documents/jobs/{job_id}/stream")
-async def stream_processing_job(job_id: str, db: Session = Depends(get_db)) -> StreamingResponse:
+async def stream_processing_job(
+    job_id: str,
+    ctx: TenantContext | None = Depends(get_optional_tenant_context),
+    db: Session = Depends(get_db),
+) -> StreamingResponse:
     """Real-time Server-Sent Events stream reflecting actual backend ingestion stages."""
     job = db.get(DocumentProcessingJob, job_id)
-    if job is None:
+    if job is None or (ctx is not None and job.organization_id != ctx.organization_id):
         raise NotFoundError(f"Processing job '{job_id}' not found.", code="job_not_found")
+    if ctx is not None:
+        check_permission(ctx, PERM_DOCUMENT_UPLOAD)
 
     initial = serialize_job(job)
 
@@ -180,11 +253,13 @@ async def stream_processing_job(job_id: str, db: Session = Depends(get_db)) -> S
 def decide_duplicate_job(
     job_id: str,
     payload: JobDecisionRequest,
+    ctx: TenantContext | None = Depends(get_optional_tenant_context),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     """Resolve a modified-document or near-duplicate upload decision."""
+    check_permission(ctx, PERM_DOCUMENT_UPLOAD)
     job = db.get(DocumentProcessingJob, job_id)
-    if job is None:
+    if job is None or (ctx is not None and job.organization_id != ctx.organization_id):
         raise NotFoundError(f"Processing job '{job_id}' not found.", code="job_not_found")
 
     if payload.action == "cancel":
@@ -223,10 +298,15 @@ def decide_duplicate_job(
 
 
 @router.post("/documents/jobs/{job_id}/cancel")
-def cancel_processing_job(job_id: str, db: Session = Depends(get_db)) -> dict[str, Any]:
+def cancel_processing_job(
+    job_id: str,
+    ctx: TenantContext | None = Depends(get_optional_tenant_context),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
     """Cancel an active upload/processing job and remove its staged copy."""
+    check_permission(ctx, PERM_DOCUMENT_UPLOAD)
     job = db.get(DocumentProcessingJob, job_id)
-    if job is None:
+    if job is None or (ctx is not None and job.organization_id != ctx.organization_id):
         raise NotFoundError(f"Processing job '{job_id}' not found.", code="job_not_found")
     if job.status in ("completed", "cancelled"):
         return {"job": serialize_job(job)}
@@ -247,10 +327,16 @@ def cancel_processing_job(job_id: str, db: Session = Depends(get_db)) -> dict[st
 def search_documents(
     q: str = Query(default="", max_length=200),
     file_type: str | None = Query(default=None, max_length=20),
+    ctx: TenantContext | None = Depends(get_optional_tenant_context),
     db: Session = Depends(get_db),
 ) -> list[DocumentOut]:
-    """Search uploaded documents by filename, type, or latest extracted text."""
-    docs = rag_service.list_documents(db)
+    """Search uploaded documents strictly within caller's organization & assignment scope."""
+    allowed_ids = _member_allowed_doc_ids(db, ctx)
+    docs = rag_service.list_documents(
+        db,
+        organization_id=ctx.organization_id if ctx else None,
+        only_document_ids=allowed_ids,
+    )
     q_low = q.strip().lower()
     ft_low = (file_type or "").strip().lower().lstrip(".")
     matched = []
@@ -274,11 +360,13 @@ def search_documents(
 def retry_processing_job(
     job_id: str,
     payload: JobRetryRequest | None = None,
+    ctx: TenantContext | None = Depends(get_optional_tenant_context),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     """Retry a failed upload job, optionally forcing OCR for poor-quality PDFs."""
+    check_permission(ctx, PERM_DOCUMENT_UPLOAD)
     job = db.get(DocumentProcessingJob, job_id)
-    if job is None:
+    if job is None or (ctx is not None and job.organization_id != ctx.organization_id):
         raise NotFoundError(f"Processing job '{job_id}' not found.", code="job_not_found")
     if not job.staged_file_path or not Path(job.staged_file_path).exists():
         raise ValidationAppError("Original upload file is no longer available. Please re-upload.", code="missing_staged_file")
@@ -304,32 +392,44 @@ def retry_processing_job(
 @router.post("/documents/upload", response_model=DocumentUploadResponse, status_code=status.HTTP_201_CREATED)
 async def upload_document(
     file: UploadFile = File(...),
+    ctx: TenantContext | None = Depends(get_optional_tenant_context),
     db: Session = Depends(get_db),
 ) -> DocumentUploadResponse:
-    return await _handle_upload(file, db)
+    return await _handle_upload(file, db, ctx=ctx)
 
 
 @router.post("/rag/upload", response_model=DocumentUploadResponse, status_code=status.HTTP_201_CREATED)
 async def rag_upload_document(
     file: UploadFile = File(...),
+    ctx: TenantContext | None = Depends(get_optional_tenant_context),
     db: Session = Depends(get_db),
 ) -> DocumentUploadResponse:
-    return await _handle_upload(file, db)
+    return await _handle_upload(file, db, ctx=ctx)
 
 
 # ---- Document Library & Version Control Endpoints ----
 
 @router.get("/documents", response_model=list[DocumentOut])
-def list_documents(db: Session = Depends(get_db)) -> list[DocumentOut]:
-    docs = rag_service.list_documents(db)
+def list_documents(
+    ctx: TenantContext | None = Depends(get_optional_tenant_context),
+    db: Session = Depends(get_db),
+) -> list[DocumentOut]:
+    allowed_ids = _member_allowed_doc_ids(db, ctx)
+    docs = rag_service.list_documents(
+        db,
+        organization_id=ctx.organization_id if ctx else None,
+        only_document_ids=allowed_ids,
+    )
     return [DocumentOut.model_validate(d) for d in docs]
 
 
 @router.get("/documents/{document_id}/versions", response_model=list[DocumentVersionOut])
-def list_document_versions(document_id: str, db: Session = Depends(get_db)) -> list[DocumentVersionOut]:
-    doc = db.get(Document, document_id)
-    if doc is None:
-        raise NotFoundError(f"Document '{document_id}' not found.", code="document_not_found")
+def list_document_versions(
+    document_id: str,
+    ctx: TenantContext | None = Depends(get_optional_tenant_context),
+    db: Session = Depends(get_db),
+) -> list[DocumentVersionOut]:
+    _assert_doc_access(db, document_id, ctx)
     versions = list(
         db.scalars(
             select(DocumentVersion)
@@ -344,12 +444,13 @@ def list_document_versions(document_id: str, db: Session = Depends(get_db)) -> l
 def get_document_version_detail(
     document_id: str,
     version_id: str,
+    ctx: TenantContext | None = Depends(get_optional_tenant_context),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
+    doc = _assert_doc_access(db, document_id, ctx)
     ver = db.get(DocumentVersion, version_id)
     if ver is None or ver.document_id != document_id:
         raise NotFoundError("Document version not found.", code="version_not_found")
-    doc = db.get(Document, document_id)
     out = DocumentVersionOut.model_validate(ver).model_dump(mode="json")
     out["document_name"] = (doc.document_name or doc.filename) if doc else ver.original_filename
     out["extracted_text"] = ver.extracted_text or ""
@@ -362,13 +463,14 @@ def preview_document_version_page(
     document_id: str,
     version_id: str,
     page: int | None = Query(default=None, ge=1),
+    ctx: TenantContext | None = Depends(get_optional_tenant_context),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     """Return clean extracted text for a specific page (or all pages) to highlight cited passages."""
+    doc = _assert_doc_access(db, document_id, ctx)
     ver = db.get(DocumentVersion, version_id)
     if ver is None or ver.document_id != document_id:
         raise NotFoundError("Document version not found.", code="version_not_found")
-    doc = db.get(Document, document_id)
     pages = ver.pages_json or []
     if not pages and ver.extracted_text:
         # Legacy backfilled version: reconstruct per-page preview from chunks
@@ -408,9 +510,12 @@ def preview_document_version_page(
 def retry_version_with_ocr(
     document_id: str,
     version_id: str,
+    ctx: TenantContext | None = Depends(get_optional_tenant_context),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     """Re-process a stored document version with forced OCR as a new version."""
+    check_permission(ctx, PERM_DOCUMENT_UPLOAD)
+    _assert_doc_access(db, document_id, ctx)
     ver = db.get(DocumentVersion, version_id)
     if ver is None or ver.document_id != document_id:
         raise NotFoundError("Document version not found.", code="version_not_found")
@@ -426,6 +531,8 @@ def retry_version_with_ocr(
         upload_mode="new_version",
         target_document_id=document_id,
         use_ocr=True,
+        organization_id=ctx.organization_id if ctx is not None else None,
+        created_by_user_id=ctx.user_id if ctx is not None else None,
     )
     launch_ingestion_job_background(job.id)
     return {"job": serialize_job(job)}
@@ -436,8 +543,10 @@ def compare_versions(
     document_id: str,
     version_a: str = Query(...),
     version_b: str = Query(...),
+    ctx: TenantContext | None = Depends(get_optional_tenant_context),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
+    _assert_doc_access(db, document_id, ctx)
     return compare_document_versions(db, document_id, version_a, version_b)
 
 
@@ -445,11 +554,10 @@ def compare_versions(
 def get_document_file(
     document_id: str,
     version_id: str | None = Query(default=None),
+    ctx: TenantContext | None = Depends(get_optional_tenant_context),
     db: Session = Depends(get_db),
 ) -> FileResponse:
-    doc = db.get(Document, document_id)
-    if doc is None:
-        raise NotFoundError("Document not found.", code="document_not_found")
+    doc = _assert_doc_access(db, document_id, ctx)
     stored = doc.stored_filename
     filename = doc.filename
     if version_id:
@@ -467,11 +575,10 @@ def get_document_file(
 def get_document_chunks(
     document_id: str,
     version_id: str | None = Query(default=None),
+    ctx: TenantContext | None = Depends(get_optional_tenant_context),
     db: Session = Depends(get_db),
 ) -> list[DocumentChunkOut]:
-    doc = db.get(Document, document_id)
-    if doc is None:
-        raise NotFoundError(f"Document '{document_id}' not found.", code="document_not_found")
+    doc = _assert_doc_access(db, document_id, ctx)
     stmt = select(DocumentChunk).where(DocumentChunk.document_id == document_id)
     target_ver = version_id or doc.latest_version_id
     if target_ver:
@@ -482,44 +589,143 @@ def get_document_chunks(
 
 
 @router.delete("/documents/{document_id}", status_code=status.HTTP_204_NO_CONTENT)
-def delete_document(document_id: str, db: Session = Depends(get_db)) -> Response:
-    rag_service.delete_document(db, document_id)
+def delete_document(
+    document_id: str,
+    ctx: TenantContext | None = Depends(get_optional_tenant_context),
+    db: Session = Depends(get_db),
+) -> Response:
+    check_permission(ctx, PERM_DOCUMENT_DELETE)
+    fname = rag_service.delete_document(
+        db,
+        document_id,
+        organization_id=ctx.organization_id if ctx else None,
+    )
+    if ctx is not None:
+        audit_log_service.record(
+            db,
+            action="document.deleted",
+            organization_id=ctx.organization_id,
+            actor_user_id=ctx.user_id,
+            resource_type="document",
+            resource_id=document_id,
+            details={"filename": fname},
+        )
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
 @router.post("/rag/query", response_model=RagQueryResponse)
-async def rag_query(payload: RagQueryRequest, db: Session = Depends(get_db)) -> RagQueryResponse:
+async def rag_query(
+    payload: RagQueryRequest,
+    ctx: TenantContext | None = Depends(get_optional_tenant_context),
+    db: Session = Depends(get_db),
+) -> RagQueryResponse:
+    scoped_doc_ids = payload.document_ids
+    if ctx is not None:
+        if not ctx.is_admin:
+            from app.orchestrator.orchestrator import (
+                MEMBER_ACCESS_DENIED_MESSAGE,
+                MEMBER_NO_ASSIGNED_DOC_MESSAGE,
+                _check_member_document_policy,
+            )
+
+            assigned_ids = document_assignment_service.get_assigned_document_ids(db, ctx.organization_id, ctx.user_id)
+            if not assigned_ids:
+                raise ForbiddenError(MEMBER_NO_ASSIGNED_DOC_MESSAGE, code="no_assigned_document")
+            if scoped_doc_ids and any(str(d) not in assigned_ids for d in scoped_doc_ids):
+                raise ForbiddenError(MEMBER_ACCESS_DENIED_MESSAGE, code="document_access_denied")
+            ok_policy, refusal, reason = _check_member_document_policy(
+                db, payload.question, ctx.organization_id, assigned_ids, force_rag=True
+            )
+            if not ok_policy:
+                raise ForbiddenError(refusal or MEMBER_ACCESS_DENIED_MESSAGE, code=reason)
+            scoped_doc_ids = [d for d in scoped_doc_ids if str(d) in assigned_ids] if scoped_doc_ids else assigned_ids
+        else:
+            if scoped_doc_ids:
+                for d_id in scoped_doc_ids:
+                    _assert_doc_access(db, d_id, ctx)
+            else:
+                org_docs = rag_service.list_documents(db, organization_id=ctx.organization_id)
+                scoped_doc_ids = [d.id for d in org_docs] or ["__none__"]
     result = await rag_service.answer_question(
         db=db,
         question=payload.question,
-        document_ids=payload.document_ids,
+        document_ids=scoped_doc_ids,
         version_id=payload.version_id,
         version_number=payload.version_number,
         top_k=payload.top_k,
         similarity_threshold=payload.similarity_threshold,
+        organization_id=ctx.organization_id if ctx else None,
+        user_id=ctx.user_id if ctx else None,
     )
     return RagQueryResponse(**result)
 
 
-# ---- Dedicated RAG Conversation History Endpoints (Preserved) ----
+# ---- Dedicated RAG Conversation History Endpoints (Strictly Private per User & Org) ----
+
+def _assert_private_rag_conversation(conv: Conversation, ctx: TenantContext | None) -> None:
+    if ctx is None:
+        return
+    if conv.organization_id != ctx.organization_id or conv.user_id != ctx.user_id:
+        raise NotFoundError(f"RAG conversation '{conv.id}' not found.", code="conversation_not_found")
+
 
 @router.post("/rag/chat", response_model=ChatResponse)
-async def rag_chat(payload: ChatRequest, db: Session = Depends(get_db)) -> ChatResponse:
-    active_docs = payload.document_ids or ([payload.selected_document_id] if payload.selected_document_id else None)
+async def rag_chat(
+    payload: ChatRequest,
+    ctx: TenantContext | None = Depends(get_optional_tenant_context),
+    db: Session = Depends(get_db),
+) -> ChatResponse:
+    raw_active_docs = payload.document_ids or ([payload.selected_document_id] if payload.selected_document_id else None)
+    if ctx is not None:
+        if not ctx.is_admin:
+            from app.orchestrator.orchestrator import (
+                MEMBER_ACCESS_DENIED_MESSAGE,
+                MEMBER_NO_ASSIGNED_DOC_MESSAGE,
+                _check_member_document_policy,
+            )
+
+            assigned_ids = document_assignment_service.get_assigned_document_ids(db, ctx.organization_id, ctx.user_id)
+            if not assigned_ids:
+                raise ForbiddenError(
+                    MEMBER_NO_ASSIGNED_DOC_MESSAGE,
+                    code="no_assigned_document",
+                )
+            if raw_active_docs and any(str(d) not in assigned_ids for d in raw_active_docs):
+                raise ForbiddenError(
+                    MEMBER_ACCESS_DENIED_MESSAGE,
+                    code="document_access_denied",
+                )
+            ok_policy, refusal, reason = _check_member_document_policy(
+                db, payload.message, ctx.organization_id, assigned_ids, force_rag=True
+            )
+            if not ok_policy:
+                raise ForbiddenError(refusal or MEMBER_ACCESS_DENIED_MESSAGE, code=reason)
+            active_docs = [str(d) for d in raw_active_docs if str(d) in assigned_ids] if raw_active_docs else assigned_ids
+        else:
+            if raw_active_docs:
+                for d_id in raw_active_docs:
+                    _assert_doc_access(db, d_id, ctx)
+            active_docs = raw_active_docs
+    else:
+        active_docs = raw_active_docs
+
     if payload.conversation_id:
         conv = db.get(Conversation, payload.conversation_id)
         if conv is None:
             raise NotFoundError(f"RAG conversation '{payload.conversation_id}' not found.", code="conversation_not_found")
+        _assert_private_rag_conversation(conv, ctx)
         if active_docs is not None:
             conv.document_ids_json = active_docs
         if payload.selected_version_id is not None:
             conv.selected_version_id = payload.selected_version_id
     else:
         conv = Conversation(
+            organization_id=ctx.organization_id if ctx else None,
+            user_id=ctx.user_id if ctx else None,
             title=_derive_title(payload.message),
             chat_type="rag",
             document_ids_json=active_docs,
-            selected_document_id=payload.selected_document_id,
+            selected_document_id=active_docs[0] if active_docs else payload.selected_document_id,
             selected_version_id=payload.selected_version_id,
         )
         db.add(conv)
@@ -542,13 +748,20 @@ async def rag_chat(payload: ChatRequest, db: Session = Depends(get_db)) -> ChatR
     conv.updated_at = datetime.now(timezone.utc)
     db.commit()
 
+    rag_doc_ids = active_docs or conv.document_ids_json
+    if ctx is not None and ctx.is_admin and not rag_doc_ids:
+        org_docs = rag_service.list_documents(db, organization_id=ctx.organization_id)
+        rag_doc_ids = [d.id for d in org_docs] or ["__none__"]
+
     rag_result = await rag_service.answer_question(
         db=db,
         question=payload.message.strip(),
-        document_ids=active_docs or conv.document_ids_json,
-        version_id=payload.selected_version_id or conv.selected_version_id,
+        document_ids=rag_doc_ids,
+        version_id=None if (ctx is not None and not ctx.is_admin) else (payload.selected_version_id or conv.selected_version_id),
         history=history,
         conversation_id=conv.id,
+        organization_id=ctx.organization_id if ctx else None,
+        user_id=ctx.user_id if ctx else None,
     )
     sources = rag_result["sources"]
     assistant_msg = Message(
@@ -563,8 +776,8 @@ async def rag_chat(payload: ChatRequest, db: Session = Depends(get_db)) -> ChatR
             "found_relevant_context": rag_result["found_relevant_context"],
             "status": rag_result.get("status", "answered"),
             "retrieval_backend": rag_result["retrieval_backend"],
-            "document_ids": active_docs or conv.document_ids_json,
-            "version_id": payload.selected_version_id or conv.selected_version_id,
+            "document_ids": rag_doc_ids,
+            "version_id": None if (ctx is not None and not ctx.is_admin) else (payload.selected_version_id or conv.selected_version_id),
         },
     )
     db.add(assistant_msg)
@@ -588,13 +801,51 @@ async def rag_chat(payload: ChatRequest, db: Session = Depends(get_db)) -> ChatR
 @router.get("/rag/conversations", response_model=list[ConversationOut])
 def list_rag_conversations(
     q: str | None = Query(default=None, max_length=200),
+    ctx: TenantContext | None = Depends(get_optional_tenant_context),
     db: Session = Depends(get_db),
 ) -> list[ConversationOut]:
-    return chat_history_service.list_conversations_with_meta(db, chat_type="rag", search=q)
+    if ctx is None:
+        return chat_history_service.list_conversations_with_meta(db, chat_type="rag", search=q)
+    from sqlalchemy import func
+
+    stmt = select(Conversation).where(
+        Conversation.organization_id == ctx.organization_id,
+        Conversation.user_id == ctx.user_id,
+        Conversation.chat_type == "rag",
+    )
+    if q and q.strip():
+        stmt = stmt.where(Conversation.title.ilike(f"%{q.strip()}%"))
+    stmt = stmt.order_by(Conversation.updated_at.desc())
+    convs = list(db.scalars(stmt).all())
+    out: list[ConversationOut] = []
+    for c in convs:
+        cnt = int(db.scalar(select(func.count(Message.id)).where(Message.conversation_id == c.id)) or 0)
+        out.append(
+            ConversationOut(
+                id=c.id,
+                title=c.title,
+                chat_type=c.chat_type,
+                document_ids_json=c.document_ids_json,
+                selected_document_id=c.selected_document_id,
+                selected_version_id=c.selected_version_id,
+                created_at=c.created_at,
+                updated_at=c.updated_at,
+                message_count=cnt,
+            )
+        )
+    return out
 
 
 @router.get("/rag/conversations/{conversation_id}", response_model=ConversationDetailOut)
-def get_rag_conversation(conversation_id: str, db: Session = Depends(get_db)) -> ConversationDetailOut:
+def get_rag_conversation(
+    conversation_id: str,
+    ctx: TenantContext | None = Depends(get_optional_tenant_context),
+    db: Session = Depends(get_db),
+) -> ConversationDetailOut:
+    conv = db.get(Conversation, conversation_id)
+    if conv is None:
+        raise NotFoundError(f"RAG conversation '{conversation_id}' not found.", code="conversation_not_found")
+    _assert_private_rag_conversation(conv, ctx)
     return chat_history_service.get_conversation_detail(db, conversation_id)
 
 
@@ -602,8 +853,34 @@ def get_rag_conversation(conversation_id: str, db: Session = Depends(get_db)) ->
 def rename_rag_conversation(
     conversation_id: str,
     payload: ConversationUpdate,
+    ctx: TenantContext | None = Depends(get_optional_tenant_context),
     db: Session = Depends(get_db),
 ) -> ConversationOut:
+    conv = db.get(Conversation, conversation_id)
+    if conv is None:
+        raise NotFoundError(f"RAG conversation '{conversation_id}' not found.", code="conversation_not_found")
+    _assert_private_rag_conversation(conv, ctx)
+    if ctx is not None and payload.document_ids:
+        if not ctx.is_admin:
+            assigned_ids = document_assignment_service.get_assigned_document_ids(db, ctx.organization_id, ctx.user_id)
+            if not assigned_ids or any(str(d) not in assigned_ids for d in payload.document_ids):
+                raise ForbiddenError(
+                    "I don't have access to that document. Please contact your organization administrator.",
+                    code="document_access_denied",
+                )
+        else:
+            for d_id in payload.document_ids:
+                _assert_doc_access(db, d_id, ctx)
+    if ctx is not None and payload.selected_document_id:
+        if not ctx.is_admin:
+            assigned_ids = document_assignment_service.get_assigned_document_ids(db, ctx.organization_id, ctx.user_id)
+            if not assigned_ids or str(payload.selected_document_id) not in assigned_ids:
+                raise ForbiddenError(
+                    "I don't have access to that document. Please contact your organization administrator.",
+                    code="document_access_denied",
+                )
+        else:
+            _assert_doc_access(db, payload.selected_document_id, ctx)
     return chat_history_service.rename_conversation(
         db,
         conversation_id=conversation_id,
@@ -615,10 +892,15 @@ def rename_rag_conversation(
 
 
 @router.delete("/rag/conversations/{conversation_id}", status_code=status.HTTP_204_NO_CONTENT)
-def delete_rag_conversation(conversation_id: str, db: Session = Depends(get_db)) -> Response:
+def delete_rag_conversation(
+    conversation_id: str,
+    ctx: TenantContext | None = Depends(get_optional_tenant_context),
+    db: Session = Depends(get_db),
+) -> Response:
     conv = db.get(Conversation, conversation_id)
     if conv is None:
         raise NotFoundError(f"RAG conversation '{conversation_id}' not found.", code="conversation_not_found")
+    _assert_private_rag_conversation(conv, ctx)
     db.delete(conv)
     db.commit()
     return Response(status_code=status.HTTP_204_NO_CONTENT)

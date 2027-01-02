@@ -3,9 +3,10 @@ import { useEffect, useState } from 'react';
 export function useTheme() {
   const [theme, setTheme] = useState(() => {
     try {
-      const saved = localStorage.getItem('assistant_theme');
+      const saved = localStorage.getItem('nexora_theme') || localStorage.getItem('assistant_theme');
       if (saved === 'light' || saved === 'dark') return saved;
-      return window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+      // Default to Nexora AI signature deep navy theme matching the logo
+      return 'dark';
     } catch {
       return 'dark';
     }
@@ -19,7 +20,7 @@ export function useTheme() {
       root.classList.remove('dark');
     }
     try {
-      localStorage.setItem('assistant_theme', theme);
+      localStorage.setItem('nexora_theme', theme);
     } catch {
       // ignore storage errors
     }

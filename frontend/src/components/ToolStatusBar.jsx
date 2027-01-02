@@ -24,12 +24,12 @@ export function ToolStatusBar({ tools = [] }) {
         return (
           <div
             key={`${tool.tool_name}-${idx}`}
-            className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs font-medium transition ${
+            className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-[11px] font-medium shadow-[0_4px_14px_-8px_rgba(0,4,18,0.45)] transition ${
               isRunning
-                ? 'border-indigo-300 bg-indigo-50 text-indigo-700 dark:border-indigo-800 dark:bg-indigo-950/60 dark:text-indigo-300'
+                ? 'bg-[#01e5d4]/14 text-teal-800 dark:text-[#5eead4]'
                 : isOk
-                  ? 'border-emerald-200 bg-emerald-50 text-emerald-700 dark:border-emerald-900 dark:bg-emerald-950/50 dark:text-emerald-300'
-                  : 'border-rose-200 bg-rose-50 text-rose-700 dark:border-rose-900 dark:bg-rose-950/50 dark:text-rose-300'
+                  ? 'bg-emerald-500/14 text-emerald-700 dark:text-emerald-300'
+                  : 'bg-rose-500/14 text-rose-700 dark:text-rose-300'
             }`}
           >
             {isRunning ? (

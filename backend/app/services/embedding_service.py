@@ -132,5 +132,62 @@ class EmbeddingService:
     def is_loaded(self) -> bool:
         return self._model is not None
 
+    def verify_compatibility(self, db: Any = None, *, load_model: bool = True) -> dict[str, Any]:
+        """Measure actual embedding dimension and compare against config and database rows."""
+        report: dict[str, Any] = {
+            "model_name": self.model_name,
+            "configured_dimension": self.dimension,
+            "actual_dimension": None,
+            "normalized": None,
+            "model_loaded": self._model is not None,
+            "stored_vector_count": 0,
+            "dimension_breakdown": [],
+            "invalid_vector_count": 0,
+            "compatible": False,
+            "error": None,
+        }
+        if load_model or self._model is not None:
+            try:
+                vec = self.embed_query("dimension compatibility verification probe")
+                report["actual_dimension"] = len(vec)
+                norm = sum(x * x for x in vec) ** 0.5
+                report["normalized"] = abs(norm - 1.0) < 0.02
+                report["model_loaded"] = True
+            except Exception as exc:
+                report["error"] = str(exc)
+
+        if db is not None:
+            from sqlalchemy import func, select
+            from app.models.document import Embedding
+
+            try:
+                total = int(db.scalar(select(func.count(Embedding.id))) or 0)
+                report["stored_vector_count"] = total
+                rows = db.execute(
+                    select(Embedding.model_name, Embedding.dimension, func.count(Embedding.id)).group_by(
+                        Embedding.model_name, Embedding.dimension
+                    )
+                ).all()
+                breakdown = [
+                    {"model_name": m, "dimension": int(d), "count": int(cnt)} for m, d, cnt in rows
+                ]
+                report["dimension_breakdown"] = breakdown
+                invalid = sum(
+                    item["count"]
+                    for item in breakdown
+                    if item["dimension"] != (report["actual_dimension"] or self.dimension)
+                )
+                report["invalid_vector_count"] = invalid
+            except Exception as exc:
+                report["error"] = report["error"] or str(exc)
+
+        dim_ok = (
+            report["actual_dimension"] is not None
+            and report["actual_dimension"] == self.dimension
+        )
+        db_ok = report["invalid_vector_count"] == 0
+        report["compatible"] = bool(dim_ok and db_ok and report["error"] is None)
+        return report
+
 
 embedding_service = EmbeddingService()

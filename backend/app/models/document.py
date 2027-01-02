@@ -41,6 +41,18 @@ class Document(Base, TimestampMixin):
     __tablename__ = "documents"
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid_str)
+    organization_id: Mapped[str | None] = mapped_column(
+        String(36),
+        ForeignKey("organizations.id", ondelete="CASCADE"),
+        nullable=True,
+        index=True,
+    )
+    uploaded_by_user_id: Mapped[str | None] = mapped_column(
+        String(36),
+        ForeignKey("users.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
     filename: Mapped[str] = mapped_column(String(255), nullable=False)
     document_name: Mapped[str | None] = mapped_column(String(255), nullable=True)
     stored_filename: Mapped[str] = mapped_column(String(255), nullable=False, unique=True)
@@ -86,6 +98,12 @@ class DocumentVersion(Base, TimestampMixin):
     )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid_str)
+    organization_id: Mapped[str | None] = mapped_column(
+        String(36),
+        ForeignKey("organizations.id", ondelete="CASCADE"),
+        nullable=True,
+        index=True,
+    )
     document_id: Mapped[str] = mapped_column(
         String(36),
         ForeignKey("documents.id", ondelete="CASCADE"),
@@ -136,6 +154,12 @@ class DocumentChunk(Base, TimestampMixin):
     )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid_str)
+    organization_id: Mapped[str | None] = mapped_column(
+        String(36),
+        ForeignKey("organizations.id", ondelete="CASCADE"),
+        nullable=True,
+        index=True,
+    )
     document_id: Mapped[str] = mapped_column(
         String(36),
         ForeignKey("documents.id", ondelete="CASCADE"),
@@ -188,6 +212,18 @@ class DocumentProcessingJob(Base, TimestampMixin):
     __tablename__ = "document_processing_jobs"
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid_str)
+    organization_id: Mapped[str | None] = mapped_column(
+        String(36),
+        ForeignKey("organizations.id", ondelete="CASCADE"),
+        nullable=True,
+        index=True,
+    )
+    created_by_user_id: Mapped[str | None] = mapped_column(
+        String(36),
+        ForeignKey("users.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
     document_id: Mapped[str | None] = mapped_column(
         String(36),
         ForeignKey("documents.id", ondelete="CASCADE"),

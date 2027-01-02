@@ -43,6 +43,7 @@ class ChatRequest(BaseModel):
     selected_document_id: str | None = None
     selected_version_id: str | None = None
     confirm_action: bool = False
+    god_mode: bool = False
 
 
 class ConversationCreate(BaseModel):

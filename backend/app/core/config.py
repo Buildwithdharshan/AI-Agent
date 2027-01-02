@@ -23,7 +23,7 @@ class Settings(BaseSettings):
     )
 
     # Application
-    app_name: str = "Agentic AI Personal Assistant"
+    app_name: str = "Nexora AI"
     app_env: str = "development"
     app_host: str = "127.0.0.1"
     app_port: int = 8000
@@ -46,20 +46,39 @@ class Settings(BaseSettings):
     embedding_dimension: int = 384
     embedding_device: str = "cpu"
 
-    # RAG pipeline
+    # RAG pipeline (Hybrid Dense + Sparse + RRF + God Mode)
     rag_chunk_size: int = Field(default=900, ge=100, le=4000)
     rag_chunk_overlap: int = Field(default=150, ge=0, le=1000)
     rag_top_k: int = Field(default=5, ge=1, le=20)
     rag_similarity_threshold: float = Field(default=0.30, ge=0.0, le=1.0)
+    rag_hybrid_enabled: bool = True
+    rag_rrf_k: int = Field(default=60, ge=1, le=200)
+    rag_dense_candidates: int = Field(default=20, ge=5, le=100)
+    rag_sparse_candidates: int = Field(default=20, ge=5, le=100)
+    rag_god_mode_top_k: int = Field(default=12, ge=4, le=30)
+    rag_god_mode_candidates: int = Field(default=40, ge=10, le=120)
+    rag_context_token_budget: int = Field(default=2200, ge=400, le=16000)
+    rag_god_mode_token_budget: int = Field(default=4500, ge=800, le=24000)
     rag_near_duplicate_threshold: float = Field(default=0.75, ge=0.1, le=1.0)
     rag_min_quality_score: float = Field(default=0.45, ge=0.0, le=1.0)
     rag_embedding_cache_size: int = Field(default=256, ge=0, le=4096)
-    max_upload_size_mb: int = Field(default=15, ge=1, le=100)
+    max_upload_size_mb: int = Field(default=500, ge=1, le=2048)
+    upload_chunk_size_mb: int = Field(default=5, ge=1, le=50)
+    max_concurrent_uploads: int = Field(default=3, ge=1, le=10)
+    upload_session_ttl_hours: int = Field(default=24, ge=1, le=168)
+    max_decompressed_zip_mb: int = Field(default=1024, ge=50, le=4096)
     upload_dir: str = "uploads"
 
-    # Security Guard
+    # Security Guard & Multi-Tenant Authentication
     security_guard_enabled: bool = True
     security_log_events: bool = True
+    auth_required: bool = True
+    access_token_ttl_minutes: int = Field(default=60, ge=5, le=1440)
+    refresh_token_ttl_days: int = Field(default=14, ge=1, le=90)
+    password_reset_ttl_minutes: int = Field(default=30, ge=5, le=180)
+    invitation_ttl_days: int = Field(default=7, ge=1, le=30)
+    expose_dev_tokens: bool = False  # Set true ONLY in local dev when SMTP email is not configured
+    rate_limit_requests_per_minute: int = Field(default=120, ge=10, le=5000)
 
     # Orchestrator
     router_use_llm_fallback: bool = True
@@ -84,6 +103,18 @@ class Settings(BaseSettings):
 
     # Timezone
     default_timezone: str = "Asia/Kolkata"
+
+    # Telegram Bot Integration (@NexoraOneaibot)
+    telegram_enabled: bool = False
+    telegram_bot_token: str = ""
+    telegram_bot_username: str = "NexoraOneaibot"
+    telegram_bridge_secret: str = ""
+    nexoraai_api_base_url: str = "http://127.0.0.1:8000"
+    nexoraai_frontend_url: str = ""
+    telegram_api_timeout_seconds: float = Field(default=130.0, ge=5.0, le=300.0)
+    telegram_max_message_length: int = Field(default=4000, ge=100, le=8000)
+    telegram_rate_limit_seconds: float = Field(default=1.5, ge=0.0, le=30.0)
+    telegram_link_token_ttl_minutes: int = Field(default=10, ge=1, le=60)
 
     @field_validator("rag_chunk_overlap")
     @classmethod

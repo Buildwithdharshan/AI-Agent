@@ -1,5 +1,6 @@
 import { useCallback, useRef, useState } from 'react';
 import { api } from '../lib/api';
+import { getActiveUserId, getSessionEpoch } from '../lib/saasApi';
 
 export function useChatStream({ onConversationUpdated }) {
   const [messages, setMessages] = useState([]);
@@ -8,8 +9,10 @@ export function useChatStream({ onConversationUpdated }) {
   const [activeTools, setActiveTools] = useState([]);
   const [error, setError] = useState(null);
   const abortRef = useRef(null);
+  const streamTokenRef = useRef(0);
 
   const stopGeneration = useCallback(() => {
+    streamTokenRef.current += 1;
     if (abortRef.current) {
       abortRef.current.abort();
       abortRef.current = null;
@@ -19,10 +22,16 @@ export function useChatStream({ onConversationUpdated }) {
   }, []);
 
   const resetMessages = useCallback((initial = []) => {
-    setMessages(initial);
+    streamTokenRef.current += 1;
+    if (abortRef.current) {
+      abortRef.current.abort();
+      abortRef.current = null;
+    }
+    setMessages(Array.isArray(initial) ? initial : []);
     setError(null);
     setActiveTools([]);
     setStatusMessage('');
+    setIsStreaming(false);
   }, []);
 
   const sendMessage = useCallback(
@@ -35,9 +44,22 @@ export function useChatStream({ onConversationUpdated }) {
       selectedDocumentId = null,
       selectedVersionId = null,
       confirmAction = false,
+      godMode = false,
     }) => {
       const trimmed = text.trim();
       if (!trimmed || isStreaming) return null;
+
+      // Capture session identity & monotonic epoch so async responses from a logged-out user
+      // can NEVER be rendered into a newly logged-in user's chat interface.
+      const epochAtStart = getSessionEpoch();
+      const userIdAtStart = getActiveUserId();
+      const myStreamToken = streamTokenRef.current + 1;
+      streamTokenRef.current = myStreamToken;
+
+      const isStale = () =>
+        streamTokenRef.current !== myStreamToken ||
+        getSessionEpoch() !== epochAtStart ||
+        getActiveUserId() !== userIdAtStart;
 
       setError(null);
       setIsStreaming(true);
@@ -80,8 +102,10 @@ export function useChatStream({ onConversationUpdated }) {
           selectedDocumentId,
           selectedVersionId,
           confirmAction,
+          godMode,
           signal: controller.signal,
           onEvent: (evt) => {
+            if (isStale()) return;
             const { type, data } = evt;
             if (type === 'status') {
               setStatusMessage(data.message || 'Working...');
@@ -179,9 +203,11 @@ export function useChatStream({ onConversationUpdated }) {
             }
           },
         });
+        if (isStale()) return null;
         onConversationUpdated?.(resolvedConvId);
         return resolvedConvId;
       } catch (err) {
+        if (isStale()) return null;
         if (err.name === 'AbortError') {
           setMessages((prev) =>
             prev.map((m) =>
@@ -202,9 +228,11 @@ export function useChatStream({ onConversationUpdated }) {
         );
         return resolvedConvId;
       } finally {
-        abortRef.current = null;
-        setIsStreaming(false);
-        setStatusMessage('');
+        if (streamTokenRef.current === myStreamToken) {
+          abortRef.current = null;
+          setIsStreaming(false);
+          setStatusMessage('');
+        }
       }
     },
     [isStreaming, onConversationUpdated]

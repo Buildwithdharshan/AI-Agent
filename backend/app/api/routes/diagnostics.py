@@ -10,10 +10,17 @@ import json
 import time
 from typing import Any
 
-from fastapi import APIRouter
+from fastapi import APIRouter, Depends
+from sqlalchemy import func, inspect, select
+from sqlalchemy.orm import Session
 
+from app.api.deps import TenantContext, check_permission, get_db, get_optional_tenant_context
 from app.core.config import get_settings
 from app.core.exceptions import ServiceUnavailableError
+from app.core.permissions import PERM_ORGANIZATION_MANAGE
+from app.db.session import has_pgvector_cached
+from app.models.document import Document, DocumentChunk, DocumentVersion
+from app.services.embedding_service import embedding_service
 from app.orchestrator.intent_classifier import (
     INTENT_TASK_PRIORITY_FILTER,
     classify_intent,
@@ -39,13 +46,74 @@ TEST_CATALOG = [
 
 
 @router.get("/llm-tests/cases")
-def get_llm_test_cases() -> list[dict[str, str]]:
+def get_llm_test_cases(
+    ctx: TenantContext | None = Depends(get_optional_tenant_context),
+) -> list[dict[str, str]]:
+    check_permission(ctx, PERM_ORGANIZATION_MANAGE)
     return TEST_CATALOG
 
 
+@router.get("/rag")
+def get_rag_diagnostics(
+    ctx: TenantContext | None = Depends(get_optional_tenant_context),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Admin-only diagnostic report for Hybrid RAG, embedding dimensions, FTS & pgvector."""
+    check_permission(ctx, PERM_ORGANIZATION_MANAGE)
+    settings = get_settings()
+    emb_report = embedding_service.verify_compatibility(db=db, load_model=True)
+    dialect = db.bind.dialect.name if db.bind is not None else "unknown"
+    fts_index_present = False
+    try:
+        insp = inspect(db.bind) if db.bind is not None else None
+        if insp is not None and "document_chunks" in insp.get_table_names():
+            fts_index_present = any(
+                idx["name"] == "ix_document_chunks_fts" for idx in insp.get_indexes("document_chunks")
+            )
+    except Exception:
+        fts_index_present = False
+
+    doc_stmt = select(func.count(Document.id))
+    ver_stmt = select(func.count(DocumentVersion.id))
+    chunk_stmt = select(func.count(DocumentChunk.id))
+    if ctx is not None:
+        doc_stmt = doc_stmt.where(Document.organization_id == ctx.organization_id)
+        ver_stmt = ver_stmt.where(DocumentVersion.organization_id == ctx.organization_id)
+        chunk_stmt = chunk_stmt.where(DocumentChunk.organization_id == ctx.organization_id)
+
+    return {
+        "database_dialect": dialect,
+        "pgvector_installed": bool(dialect == "postgresql" and has_pgvector_cached()),
+        "fts_gin_index_present": fts_index_present,
+        "embedding": emb_report,
+        "counts": {
+            "documents": int(db.scalar(doc_stmt) or 0),
+            "versions": int(db.scalar(ver_stmt) or 0),
+            "chunks": int(db.scalar(chunk_stmt) or 0),
+        },
+        "config": {
+            "chunk_size": settings.rag_chunk_size,
+            "chunk_overlap": settings.rag_chunk_overlap,
+            "top_k": settings.rag_top_k,
+            "similarity_threshold": settings.rag_similarity_threshold,
+            "hybrid_enabled": settings.rag_hybrid_enabled,
+            "rrf_k": settings.rag_rrf_k,
+            "dense_candidates": settings.rag_dense_candidates,
+            "sparse_candidates": settings.rag_sparse_candidates,
+            "god_mode_top_k": settings.rag_god_mode_top_k,
+            "god_mode_candidates": settings.rag_god_mode_candidates,
+            "context_token_budget": settings.rag_context_token_budget,
+            "god_mode_token_budget": settings.rag_god_mode_token_budget,
+        },
+    }
+
+
 @router.post("/llm-tests/run")
-async def run_llm_tests() -> dict[str, Any]:
+async def run_llm_tests(
+    ctx: TenantContext | None = Depends(get_optional_tenant_context),
+) -> dict[str, Any]:
     """Run all 12 real tests against the configured Ollama LLM and return measured results."""
+    check_permission(ctx, PERM_ORGANIZATION_MANAGE)
     settings = get_settings()
     results: list[dict[str, Any]] = []
     latencies: list[float] = []

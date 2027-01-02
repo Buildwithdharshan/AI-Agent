@@ -8,10 +8,11 @@ from pathlib import Path
 from typing import Any
 
 from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
-from app.core.exceptions import NotFoundError, ServiceUnavailableError
+from app.core.exceptions import DuplicateDocumentError, NotFoundError, ServiceUnavailableError
 from app.models.document import Document, DocumentChunk, DocumentVersion, Embedding
 from app.schemas.chat import SourceReference
 from app.services.document_processor import (
@@ -84,22 +85,34 @@ class RagService:
         upload_mode: str = "auto",
         target_document_id: str | None = None,
         force_ocr: bool = False,
+        organization_id: str | None = None,
+        uploaded_by_user_id: str | None = None,
     ) -> tuple[Document, bool]:
-        """Synchronous ingestion helper preserving legacy callers and creating Version 1/V(N+1)."""
+        """Synchronous ingestion helper preserving legacy callers and scoping dedup per organization."""
         file_type = validate_upload_file(filename, len(content), content=content)
         safe_name = sanitize_filename(filename)
         digest = compute_sha256(content)
 
-        # Level 1 exact file hash dedup
+        # Level 1 exact file hash dedup (strictly scoped to organization!)
         if upload_mode == "auto":
-            existing_ver = db.scalar(
-                select(DocumentVersion).where(DocumentVersion.file_hash == digest).limit(1)
+            ver_stmt = (
+                select(DocumentVersion)
+                .join(Document, Document.id == DocumentVersion.document_id)
+                .where(DocumentVersion.file_hash == digest, Document.status != "deleted")
             )
+            doc_stmt = select(Document).where(Document.sha256 == digest, Document.status != "deleted")
+            if organization_id is not None:
+                ver_stmt = ver_stmt.where(Document.organization_id == organization_id)
+                doc_stmt = doc_stmt.where(Document.organization_id == organization_id)
+            else:
+                ver_stmt = ver_stmt.where(Document.organization_id.is_(None))
+                doc_stmt = doc_stmt.where(Document.organization_id.is_(None))
+            existing_ver = db.scalar(ver_stmt.limit(1))
             if existing_ver is not None:
                 existing_doc = db.get(Document, existing_ver.document_id)
                 if existing_doc is not None:
                     return existing_doc, True
-            existing = db.scalar(select(Document).where(Document.sha256 == digest).limit(1))
+            existing = db.scalar(doc_stmt.limit(1))
             if existing is not None:
                 return existing, True
 
@@ -107,17 +120,28 @@ class RagService:
         pages = report.pages
         steps = list(report.steps)
 
-        # Level 2 content hash dedup
+        # Level 2 content hash dedup (strictly scoped to organization!)
         if upload_mode == "auto":
-            same_content_ver = db.scalar(
+            c_stmt = (
                 select(DocumentVersion)
-                .where(DocumentVersion.content_hash == report.content_hash)
-                .limit(1)
+                .join(Document, Document.id == DocumentVersion.document_id)
+                .where(DocumentVersion.content_hash == report.content_hash, Document.status != "deleted")
             )
+            c_doc_stmt = select(Document).where(Document.content_hash == report.content_hash, Document.status != "deleted")
+            if organization_id is not None:
+                c_stmt = c_stmt.where(Document.organization_id == organization_id)
+                c_doc_stmt = c_doc_stmt.where(Document.organization_id == organization_id)
+            else:
+                c_stmt = c_stmt.where(Document.organization_id.is_(None))
+                c_doc_stmt = c_doc_stmt.where(Document.organization_id.is_(None))
+            same_content_ver = db.scalar(c_stmt.limit(1))
             if same_content_ver is not None:
                 existing_doc = db.get(Document, same_content_ver.document_id)
                 if existing_doc is not None:
                     return existing_doc, True
+            same_content_doc = db.scalar(c_doc_stmt.limit(1))
+            if same_content_doc is not None:
+                return same_content_doc, True
 
         chunks = chunk_pages(
             pages,
@@ -179,6 +203,8 @@ class RagService:
         else:
             next_num = 1
             doc = Document(
+                organization_id=organization_id,
+                uploaded_by_user_id=uploaded_by_user_id,
                 filename=safe_name,
                 document_name=safe_name,
                 stored_filename=stored_filename,
@@ -211,6 +237,7 @@ class RagService:
             db.flush()
 
         ver = DocumentVersion(
+            organization_id=doc.organization_id,
             document_id=doc.id,
             version_number=next_num,
             original_filename=safe_name,
@@ -240,6 +267,7 @@ class RagService:
 
         for chunk, vec in zip(chunks, vectors):
             chunk_row = DocumentChunk(
+                organization_id=doc.organization_id,
                 document_id=doc.id,
                 version_id=ver.id,
                 chunk_index=chunk.chunk_index,
@@ -277,21 +305,56 @@ class RagService:
             db.commit()
             db.refresh(doc)
             return doc, False
+        except IntegrityError as exc:
+            db.rollback()
+            if stored_path.exists():
+                stored_path.unlink(missing_ok=True)
+            raise DuplicateDocumentError(
+                "This document already exists in your organization.",
+                code="duplicate_document",
+            ) from exc
         except Exception:
             db.rollback()
             if stored_path.exists():
                 stored_path.unlink(missing_ok=True)
             raise
 
-    def list_documents(self, db: Session) -> list[Document]:
-        return list(db.scalars(select(Document).order_by(Document.updated_at.desc())).all())
+    def list_documents(
+        self,
+        db: Session,
+        *,
+        organization_id: str | None = None,
+        only_document_ids: list[str] | None = None,
+    ) -> list[Document]:
+        stmt = select(Document).order_by(Document.updated_at.desc())
+        if organization_id is not None:
+            stmt = stmt.where(Document.organization_id == organization_id)
+        if only_document_ids is not None:
+            if not only_document_ids:
+                return []
+            stmt = stmt.where(Document.id.in_(only_document_ids))
+        return list(db.scalars(stmt).all())
 
-    def get_document_count(self, db: Session) -> int:
-        return int(db.scalar(select(func.count(Document.id))) or 0)
+    def get_document_count(
+        self,
+        db: Session,
+        *,
+        organization_id: str | None = None,
+    ) -> int:
+        stmt = select(func.count(Document.id))
+        if organization_id is not None:
+            stmt = stmt.where(Document.organization_id == organization_id)
+        return int(db.scalar(stmt) or 0)
 
-    def delete_document(self, db: Session, document_id: str) -> str:
+    def delete_document(
+        self,
+        db: Session,
+        document_id: str,
+        *,
+        organization_id: str | None = None,
+    ) -> str:
         doc = db.get(Document, document_id)
-        if doc is None:
+        if doc is None or (organization_id is not None and doc.organization_id != organization_id):
             raise NotFoundError(f"Document '{document_id}' not found.", code="document_not_found")
         filename = doc.document_name or doc.filename
         stored_files = {doc.stored_filename}
@@ -352,10 +415,18 @@ class RagService:
         document_ids: list[str] | None = None,
         version_id: str | None = None,
         version_number: int | None = None,
+        organization_id: str | None = None,
     ) -> dict[str, Any]:
-        """Validate selected document(s), version ownership, and presence of indexed chunks & embeddings."""
+        """Validate selected document(s), organization ownership, version ownership, and indexed embeddings."""
         if not document_ids:
-            total_emb = int(db.scalar(select(func.count(Embedding.id))) or 0)
+            stmt_cnt = (
+                select(func.count(Embedding.id))
+                .join(DocumentChunk, DocumentChunk.id == Embedding.chunk_id)
+                .join(Document, Document.id == DocumentChunk.document_id)
+            )
+            if organization_id is not None:
+                stmt_cnt = stmt_cnt.where(Document.organization_id == organization_id)
+            total_emb = int(db.scalar(stmt_cnt) or 0)
             return {
                 "valid": total_emb > 0,
                 "reason": "ok" if total_emb > 0 else "no_indexed_embeddings",
@@ -363,7 +434,10 @@ class RagService:
                 "chunk_count": total_emb,
             }
 
-        existing_docs = list(db.scalars(select(Document).where(Document.id.in_(document_ids))).all())
+        doc_stmt = select(Document).where(Document.id.in_(document_ids))
+        if organization_id is not None:
+            doc_stmt = doc_stmt.where(Document.organization_id == organization_id)
+        existing_docs = list(db.scalars(doc_stmt).all())
         if not existing_docs:
             return {
                 "valid": False,
@@ -371,9 +445,10 @@ class RagService:
                 "target_version_ids": [],
                 "chunk_count": 0,
             }
+        authorized_ids = [d.id for d in existing_docs]
 
         target_version_ids = self._resolve_target_version_ids(
-            db, document_ids=document_ids, version_id=version_id, version_number=version_number
+            db, document_ids=authorized_ids, version_id=version_id, version_number=version_number
         )
         if not target_version_ids:
             return {
@@ -388,7 +463,7 @@ class RagService:
                 select(func.count(Embedding.id))
                 .join(DocumentChunk, DocumentChunk.id == Embedding.chunk_id)
                 .where(
-                    DocumentChunk.document_id.in_(document_ids),
+                    DocumentChunk.document_id.in_(authorized_ids),
                     DocumentChunk.version_id.in_(target_version_ids),
                 )
             )
@@ -419,8 +494,10 @@ class RagService:
         top_k: int | None = None,
         similarity_threshold: float | None = None,
         conversation_id: str | None = None,
+        organization_id: str | None = None,
+        user_id: str | None = None,
     ) -> tuple[list[SourceReference], list[str], str]:
-        """Embed query and retrieve top-K deduplicated chunks strictly scoped to target document & version."""
+        """Embed query and retrieve top-K deduplicated chunks strictly scoped to target org, document & version."""
         k = top_k if top_k is not None else self.settings.rag_top_k
         threshold = (
             similarity_threshold
@@ -435,8 +512,9 @@ class RagService:
         backend = "pgvector" if use_pgvector else ("postgres_cosine" if dialect == "postgresql" else "local_cosine")
 
         logger.info(
-            "rag_request_received conversation_id=%s document_ids=%s version_id=%s version_number=%s threshold=%.3f top_k=%d",
+            "rag_request_received conversation_id=%s org_id=%s document_ids=%s version_id=%s version_number=%s threshold=%.3f top_k=%d",
             conversation_id,
+            organization_id,
             document_ids,
             version_id,
             version_number,
@@ -444,10 +522,27 @@ class RagService:
             k,
         )
 
-        doc_count = self.get_document_count(db)
+        doc_count = self.get_document_count(db, organization_id=organization_id)
         if doc_count == 0:
             logger.info("rag_retrieval_skipped reason=no_documents")
             return [], [], backend
+
+        if document_ids is not None and len(document_ids) == 0:
+            return [], [], backend
+
+        # Enforce organization boundary on requested document_ids before searching
+        if document_ids and organization_id is not None:
+            org_doc_ids = list(
+                db.scalars(
+                    select(Document.id).where(
+                        Document.id.in_(document_ids),
+                        Document.organization_id == organization_id,
+                    )
+                ).all()
+            )
+            if not org_doc_ids:
+                return [], [], backend
+            document_ids = org_doc_ids
 
         # Strict validation BEFORE embedding/searching: never leak across documents or versions
         target_version_ids = self._resolve_target_version_ids(
@@ -490,6 +585,8 @@ class RagService:
                 .order_by(distance.asc())
                 .limit(fetch_k)
             )
+            if organization_id is not None:
+                stmt = stmt.where(Document.organization_id == organization_id)
             if document_ids:
                 stmt = stmt.where(DocumentChunk.document_id.in_(document_ids))
             if target_version_ids:
@@ -508,6 +605,8 @@ class RagService:
                 .join(Document, Document.id == DocumentChunk.document_id)
                 .outerjoin(DocumentVersion, DocumentVersion.id == DocumentChunk.version_id)
             )
+            if organization_id is not None:
+                stmt = stmt.where(Document.organization_id == organization_id)
             if document_ids:
                 stmt = stmt.where(DocumentChunk.document_id.in_(document_ids))
             if target_version_ids:
@@ -540,6 +639,9 @@ class RagService:
         for score, chunk, doc, ver in scored_rows:
             if len(sources) >= k:
                 break
+            if organization_id is not None and doc.organization_id != organization_id:
+                logger.error("rag_org_isolation_violation doc_id=%s expected_org=%s", doc.id, organization_id)
+                continue
             if document_ids and doc.id not in document_ids:
                 logger.error("rag_isolation_violation doc_id=%s expected=%s", doc.id, document_ids)
                 continue
@@ -555,6 +657,8 @@ class RagService:
                 chunk.content,
                 db=db,
                 conversation_id=conversation_id,
+                organization_id=organization_id,
+                user_id=user_id,
             )
             match_label, reliability_note = classify_match_strength(score)
             ver_num = ver.version_number if ver else (doc.latest_version_number or 1)
@@ -600,6 +704,8 @@ class RagService:
         similarity_threshold: float | None = None,
         history: list[dict[str, str]] | None = None,
         conversation_id: str | None = None,
+        organization_id: str | None = None,
+        user_id: str | None = None,
     ) -> dict[str, Any]:
         sources, chunk_texts, backend = self.retrieve(
             db,
@@ -610,6 +716,8 @@ class RagService:
             top_k=top_k,
             similarity_threshold=similarity_threshold,
             conversation_id=conversation_id,
+            organization_id=organization_id,
+            user_id=user_id,
         )
         if not sources:
             return {

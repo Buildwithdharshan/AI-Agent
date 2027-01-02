@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'framer-motion';
-import { AlertCircle, CheckCircle2, X } from 'lucide-react';
-import { api } from './lib/api';
+import { AlertCircle, CheckCircle2, Menu, X } from 'lucide-react';
+import { abortAllPendingApiRequests, api } from './lib/api';
+import { getActiveUserId, getSessionEpoch, saasApi } from './lib/saasApi';
 import { useTheme } from './hooks/useTheme';
 import { useChatStream } from './hooks/useChatStream';
 import { Sidebar } from './components/Sidebar';
@@ -13,13 +14,42 @@ import { SettingsView } from './components/SettingsView';
 import { ConfirmDialog } from './components/ConfirmDialog';
 import { DuplicateVersionDialog } from './components/DuplicateVersionDialog';
 import { DocumentPreviewModal } from './components/DocumentPreviewModal';
+import { LandingPage } from './components/LandingPage';
+import { AuthPage } from './components/AuthPage';
+import { OrgAdminView } from './components/OrgAdminView';
+import { ForcePasswordChangeScreen } from './components/ForcePasswordChangeScreen';
+import { ProfileModal } from './components/ProfileModal';
+import { useAuth } from './context/AuthContext';
+import { getUploadConfig, uploadFileResumable } from './lib/chunkUploader';
 
 const ALLOWED_EXTENSIONS = ['.pdf', '.docx', '.txt'];
-const MAX_UPLOAD_MB = 15;
 
 export default function App() {
+  const {
+    user,
+    isAuthenticated,
+    loading: authLoading,
+    orgVersion,
+    isAdmin,
+    activeOrg,
+    activeOrgId,
+    registerSessionCleanup,
+  } = useAuth();
+  const [assignedDoc, setAssignedDoc] = useState(null);
+  const [assignedDocs, setAssignedDocs] = useState([]);
+  const [greeting, setGreeting] = useState(null);
+  const [profileOpen, setProfileOpen] = useState(false);
+  const [uploadConfig, setUploadConfig] = useState({ max_file_size_mb: 500, chunk_size_mb: 5 });
   const { theme, toggleTheme } = useTheme();
+  const [showLanding, setShowLanding] = useState(() => {
+    try {
+      return sessionStorage.getItem('nexora_entered_app') !== 'true';
+    } catch {
+      return true;
+    }
+  });
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [activeTab, setActiveTab] = useState('chat');
   const [searchQuery, setSearchQuery] = useState('');
 
@@ -30,6 +60,7 @@ export default function App() {
   const [selectedVersionId, setSelectedVersionId] = useState('latest');
   const [documents, setDocuments] = useState([]);
   const [useRag, setUseRag] = useState(true);
+  const [godMode, setGodMode] = useState(false);
   const [deleteConvTarget, setDeleteConvTarget] = useState(null);
   const [toast, setToast] = useState(null);
 
@@ -60,24 +91,38 @@ export default function App() {
 
   const loadConversations = useCallback(
     async (q = searchQuery) => {
+      if (!isAuthenticated || !user?.id) {
+        setConversations([]);
+        return;
+      }
+      const epochAtStart = getSessionEpoch();
+      const userIdAtStart = user.id;
       try {
         const list = await api.listConversations(null, q);
+        if (getSessionEpoch() !== epochAtStart || getActiveUserId() !== userIdAtStart) return;
         setConversations(list || []);
       } catch {
-        // ignore if backend offline
+        // ignore if aborted or backend offline
       }
     },
-    [searchQuery]
+    [searchQuery, isAuthenticated, user?.id]
   );
 
   const loadDocuments = useCallback(async () => {
+    if (!isAuthenticated || !user?.id) {
+      setDocuments([]);
+      return;
+    }
+    const epochAtStart = getSessionEpoch();
+    const userIdAtStart = user.id;
     try {
       const data = await api.listDocuments();
+      if (getSessionEpoch() !== epochAtStart || getActiveUserId() !== userIdAtStart) return;
       setDocuments(data || []);
     } catch {
-      // ignore if backend offline
+      // ignore if aborted or backend offline
     }
-  }, []);
+  }, [isAuthenticated, user?.id]);
 
   const upsertJob = useCallback((updated) => {
     if (!updated?.id) return;
@@ -121,38 +166,199 @@ export default function App() {
 
   useEffect(() => {
     loadHealth();
-    loadDocuments();
-    api
-      .listJobs(10)
-      .then((list) => {
-        const activeList = (list || []).filter((j) =>
-          ['uploading', 'processing', 'extracting', 'chunking', 'embedding', 'indexing', 'awaiting_decision'].includes(
-            j.status
-          )
-        );
-        if (activeList.length) {
-          setJobs(activeList);
-          activeList.forEach((j) => {
-            if (j.status !== 'awaiting_decision') watchJob(j.id);
-          });
-        }
-      })
-      .catch(() => {});
-
     return () => {
       Object.values(eventSourcesRef.current).forEach((close) => close?.());
       eventSourcesRef.current = {};
     };
-  }, [loadHealth, loadDocuments, watchJob]);
+  }, [loadHealth]);
+
+  const {
+    messages,
+    isStreaming,
+    statusMessage,
+    activeTools,
+    error,
+    sendMessage,
+    stopGeneration,
+    resetMessages,
+  } = useChatStream({
+    onConversationUpdated: (convId) => {
+      if (convId) setActiveConversationId(convId);
+      loadConversations(searchQuery);
+    },
+  });
+
+  // Centralized logout / user-switch / org-switch cleanup:
+  // cancels all in-flight API requests, SSE streams, XHR uploads, and wipes all user-scoped state.
+  const clearAllWorkspaceState = useCallback(
+    (reason = 'logout') => {
+      abortAllPendingApiRequests();
+      stopGeneration();
+      resetMessages([]);
+
+      Object.values(eventSourcesRef.current).forEach((close) => close?.());
+      eventSourcesRef.current = {};
+      Object.values(cancelXhrMapRef.current).forEach((ref) => {
+        try {
+          ref?.current?.();
+        } catch {
+          // ignore
+        }
+      });
+      cancelXhrMapRef.current = {};
+      fileMapRef.current = {};
+
+      setConversations([]);
+      setActiveConversationId(null);
+      setDocuments([]);
+      setAssignedDoc(null);
+      setGreeting(null);
+      setSelectedDocId(null);
+      setSelectedVersionId('latest');
+      setGodMode(false);
+      setSearchQuery('');
+      setJobs([]);
+      setDecisionJob(null);
+      setPreviewTarget(null);
+      setDeleteConvTarget(null);
+      setToast(null);
+      setProfileOpen(false);
+      if (reason !== 'org_switch') {
+        setActiveTab('chat');
+      }
+    },
+    [stopGeneration, resetMessages]
+  );
 
   useEffect(() => {
-    const timer = setTimeout(() => loadConversations(searchQuery), 180);
+    return registerSessionCleanup(clearAllWorkspaceState);
+  }, [registerSessionCleanup, clearAllWorkspaceState]);
+
+  const prevUserIdRef = useRef(user?.id || null);
+  useEffect(() => {
+    const prevUserId = prevUserIdRef.current;
+    const currUserId = user?.id || null;
+    if (prevUserId !== currUserId) {
+      prevUserIdRef.current = currUserId;
+      clearAllWorkspaceState(currUserId ? 'user_switch' : 'logout');
+    }
+
+    if (!isAuthenticated || !currUserId) {
+      return;
+    }
+
+    const epochAtStart = getSessionEpoch();
+    loadHealth();
+    loadDocuments();
+    loadConversations('');
+
+    if (isAdmin) {
+      api
+        .listJobs(10)
+        .then((list) => {
+          if (getSessionEpoch() !== epochAtStart || getActiveUserId() !== currUserId) return;
+          const activeList = (list || []).filter((j) =>
+            ['uploading', 'processing', 'extracting', 'chunking', 'embedding', 'indexing', 'awaiting_decision'].includes(
+              j.status
+            )
+          );
+          if (activeList.length) {
+            setJobs(activeList);
+            activeList.forEach((j) => {
+              if (j.status !== 'awaiting_decision') watchJob(j.id);
+            });
+          }
+        })
+        .catch(() => {});
+    }
+
+    if (!isAdmin && activeOrgId) {
+      saasApi
+        .getMyAssignment(activeOrgId)
+        .then((res) => {
+          if (getSessionEpoch() !== epochAtStart || getActiveUserId() !== currUserId) return;
+          const list = Array.isArray(res?.documents)
+            ? res.documents
+            : res?.document
+              ? [res.document]
+              : [];
+          setAssignedDocs(list);
+          setAssignedDoc(list[0] || null);
+          const validIds = new Set(list.map((d) => d.id));
+          setSelectedDocId((prev) => (prev && validIds.has(prev) ? prev : null));
+        })
+        .catch(() => {
+          if (getSessionEpoch() !== epochAtStart || getActiveUserId() !== currUserId) return;
+          setAssignedDocs([]);
+          setAssignedDoc(null);
+          setSelectedDocId(null);
+        });
+    } else {
+      setAssignedDocs([]);
+      setAssignedDoc(null);
+    }
+  }, [
+    isAuthenticated,
+    user?.id,
+    isAdmin,
+    activeOrgId,
+    orgVersion,
+    clearAllWorkspaceState,
+    loadHealth,
+    loadDocuments,
+    loadConversations,
+    watchJob,
+  ]);
+
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      if (isAuthenticated) loadConversations(searchQuery);
+    }, 180);
     return () => clearTimeout(timer);
-  }, [searchQuery, loadConversations]);
+  }, [searchQuery, isAuthenticated, loadConversations]);
+
+  useEffect(() => {
+    if (!isAuthenticated || !user?.id) {
+      setGreeting(null);
+      return;
+    }
+    const epochAtStart = getSessionEpoch();
+    const localHour = new Date().getHours();
+    api
+      .getGreeting(localHour)
+      .then((res) => {
+        if (getSessionEpoch() === epochAtStart && res?.greeting) {
+          setGreeting(res.greeting);
+        }
+      })
+      .catch(() => {});
+  }, [
+    isAuthenticated,
+    user?.id,
+    user?.display_name,
+    user?.first_name,
+    user?.full_name,
+    activeOrgId,
+    activeOrg?.display_name,
+    activeOrg?.name,
+    orgVersion,
+  ]);
+
+  useEffect(() => {
+    getUploadConfig()
+      .then((cfg) => {
+        if (cfg?.max_file_size_mb) setUploadConfig(cfg);
+      })
+      .catch(() => {});
+  }, []);
 
   const handleUploadFile = useCallback(
     async (file, replaceJobId = null) => {
       if (!file) return;
+      if (!isAdmin) {
+        showToast('error', 'Only organization administrators can upload documents.');
+        return;
+      }
       const lower = (file.name || '').toLowerCase();
       const validExt = ALLOWED_EXTENSIONS.some((ext) => lower.endsWith(ext));
       const tempId = replaceJobId || `local-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
@@ -190,24 +396,7 @@ export default function App() {
         return;
       }
 
-      if (file.size > MAX_UPLOAD_MB * 1024 * 1024) {
-        const errJob = {
-          id: tempId,
-          filename: file.name,
-          file_size_bytes: file.size,
-          status: 'failed',
-          stage: 'failed',
-          progress_percent: 0,
-          error_message: `File exceeds the permitted size of ${MAX_UPLOAD_MB} MB.`,
-          stages: [],
-          isLocalError: true,
-        };
-        upsertJob(errJob);
-        showToast('error', errJob.error_message);
-        return;
-      }
-
-      // Store real File object for retry
+      // Preserve real File object for retry / resume
       fileMapRef.current[tempId] = file;
       const cancelRef = { current: null };
       cancelXhrMapRef.current[tempId] = cancelRef;
@@ -218,20 +407,22 @@ export default function App() {
         file_size_bytes: file.size,
         file_type: lower.split('.').pop(),
         status: 'uploading',
-        stage: 'uploading',
+        stage: 'preparing',
         progress_percent: 1,
-        message: 'Uploading file...',
+        message: 'Preparing file for resumable upload...',
         stages: [],
         isLocalError: false,
       });
 
       try {
-        const res = await api.uploadDocumentAsync(file, {
+        const res = await uploadFileResumable(file, {
           onCancelRef: cancelRef,
-          onProgress: (pct) => {
+          onProgress: ({ stage, percent, bytesUploaded, message }) => {
             setJobs((prev) =>
               prev.map((j) =>
-                j.id === tempId ? { ...j, progress_percent: pct, message: `Uploading file (${pct}%)...` } : j
+                j.id === tempId
+                  ? { ...j, stage, progress_percent: percent, bytes_uploaded: bytesUploaded, message }
+                  : j
               )
             );
           },
@@ -239,7 +430,6 @@ export default function App() {
         delete cancelXhrMapRef.current[tempId];
         if (res?.job) {
           const realJob = { ...res.job, file_size_bytes: file.size };
-          // Keep File mapped to real backend job ID too in case ingestion needs re-upload
           fileMapRef.current[realJob.id] = file;
           delete fileMapRef.current[tempId];
           setJobs((prev) => [realJob, ...prev.filter((j) => j.id !== tempId && j.id !== realJob.id)]);
@@ -273,7 +463,7 @@ export default function App() {
         showToast('error', msg);
       }
     },
-    [upsertJob, watchJob, showToast]
+    [isAdmin, upsertJob, watchJob, showToast]
   );
 
   const handleStartOcrRetryJob = useCallback(
@@ -299,7 +489,7 @@ export default function App() {
         showToast('error', err.message || 'Could not save your decision.');
       }
     },
-    [upsertJob, watchJob, showToast]
+    [isAdmin, upsertJob, watchJob, showToast]
   );
 
   const handleRetryJob = useCallback(
@@ -376,22 +566,6 @@ export default function App() {
     setJobs((prev) => prev.filter((j) => j.id !== jobId));
   }, []);
 
-  const {
-    messages,
-    isStreaming,
-    statusMessage,
-    activeTools,
-    error,
-    sendMessage,
-    stopGeneration,
-    resetMessages,
-  } = useChatStream({
-    onConversationUpdated: (convId) => {
-      if (convId) setActiveConversationId(convId);
-      loadConversations(searchQuery);
-    },
-  });
-
   const handleNewChat = () => {
     stopGeneration();
     setActiveConversationId(null);
@@ -405,11 +579,14 @@ export default function App() {
     stopGeneration();
     setActiveTab('chat');
     setActiveConversationId(convId);
+    const epochAtStart = getSessionEpoch();
+    const userIdAtStart = user?.id;
     try {
       const detail =
         chatType === 'rag'
           ? await api.getRagConversation(convId)
           : await api.getConversation(convId);
+      if (getSessionEpoch() !== epochAtStart || getActiveUserId() !== userIdAtStart) return;
       resetMessages(detail.messages || []);
       const docId =
         detail.selected_document_id ||
@@ -418,7 +595,9 @@ export default function App() {
       setSelectedDocId(docId);
       setSelectedVersionId(detail.selected_version_id || 'latest');
     } catch {
+      if (getSessionEpoch() !== epochAtStart || getActiveUserId() !== userIdAtStart) return;
       resetMessages([]);
+      setActiveConversationId(null);
     }
   };
 
@@ -450,17 +629,21 @@ export default function App() {
 
   const handleSendUnified = async (text, confirmAction = false) => {
     const isDocSelected = Boolean(selectedDocId);
+    const epochAtStart = getSessionEpoch();
+    const userIdAtStart = user?.id;
     const newId = await sendMessage({
       text,
       conversationId: activeConversationId,
-      // Explicitly send 'rag' whenever a document is selected so backend enforces mandatory strict RAG
-      chatType: isDocSelected ? 'rag' : 'general',
+      // Independent per-message classification: never force sticky RAG for unrelated questions.
+      chatType: 'general',
       useRag: isDocSelected ? true : useRag,
       documentIds: isDocSelected ? [selectedDocId] : null,
       selectedDocumentId: isDocSelected ? selectedDocId : null,
       selectedVersionId: isDocSelected ? (selectedVersionId || 'latest') : null,
       confirmAction,
+      godMode,
     });
+    if (getSessionEpoch() !== epochAtStart || getActiveUserId() !== userIdAtStart) return;
     if (newId && newId !== activeConversationId) {
       setActiveConversationId(newId);
     }
@@ -484,8 +667,59 @@ export default function App() {
     )
   ).length;
 
+  const handleEnterApp = () => {
+    try {
+      sessionStorage.setItem('nexora_entered_app', 'true');
+    } catch {
+      // ignore storage errors
+    }
+    setShowLanding(false);
+  };
+
+  if (showLanding) {
+    return (
+      <LandingPage
+        isAuthenticated={isAuthenticated}
+        onLaunch={handleEnterApp}
+      />
+    );
+  }
+
+  if (authLoading) {
+    return (
+      <div className="flex h-screen w-screen items-center justify-center app-shell-bg text-[#01e5d4] text-sm font-medium">
+        <div className="glass-card rounded-2xl px-6 py-4 flex items-center gap-3">
+          <span className="h-2.5 w-2.5 rounded-full bg-[#01e5d4] animate-pulse-soft shadow-nexora-cyan" />
+          <span>Loading Nexora AI workspace...</span>
+        </div>
+      </div>
+    );
+  }
+
+  if (!isAuthenticated) {
+    return (
+      <AuthPage
+        onBackToLanding={() => setShowLanding(true)}
+        onAuthenticated={() => setActiveTab('chat')}
+      />
+    );
+  }
+
+  if (user?.must_change_password) {
+    return <ForcePasswordChangeScreen />;
+  }
+
+  const sessionKey = `${user?.id || 'anon'}:${activeOrgId || 'none'}:${orgVersion}`;
+
   return (
-    <div className="flex h-screen w-screen overflow-hidden bg-gradient-to-br from-slate-50 via-white to-indigo-50/30 dark:from-slate-950 dark:via-slate-950 dark:to-indigo-950/15 text-slate-900 dark:text-slate-100">
+    <div key={sessionKey} className="relative flex h-screen w-screen overflow-hidden app-shell-bg text-slate-900 dark:text-slate-100">
+      {/* Subtle ambient background glow orbs */}
+      <div className="pointer-events-none fixed inset-0 overflow-hidden" aria-hidden="true">
+        <div className="absolute -top-40 left-[12%] h-[460px] w-[560px] rounded-full bg-[radial-gradient(circle,rgba(1,229,212,0.085)_0%,transparent_70%)] blur-3xl dark:bg-[radial-gradient(circle,rgba(1,229,212,0.10)_0%,transparent_70%)]" />
+        <div className="absolute top-[18%] -right-32 h-[500px] w-[520px] rounded-full bg-[radial-gradient(circle,rgba(139,92,246,0.08)_0%,transparent_70%)] blur-3xl dark:bg-[radial-gradient(circle,rgba(139,92,246,0.12)_0%,transparent_70%)]" />
+        <div className="absolute -bottom-44 left-[38%] h-[420px] w-[620px] rounded-full bg-[radial-gradient(circle,rgba(56,189,248,0.06)_0%,transparent_70%)] blur-3xl dark:bg-[radial-gradient(circle,rgba(14,116,144,0.14)_0%,transparent_70%)]" />
+      </div>
+
       <Sidebar
         collapsed={sidebarCollapsed}
         onToggleCollapse={() => setSidebarCollapsed((c) => !c)}
@@ -501,13 +735,43 @@ export default function App() {
         onNewChat={handleNewChat}
         onRequestDeleteConversation={(conv) => setDeleteConvTarget(conv)}
         onQuickSelectDocument={(doc) => handleQuickSelectDocument(doc, 'latest')}
+        onOpenLanding={() => setShowLanding(true)}
+        onOpenProfile={() => setProfileOpen(true)}
+        onOrgSwitched={() => {
+          stopGeneration();
+          setActiveConversationId(null);
+          resetMessages([]);
+          setSelectedDocId(null);
+          setSelectedVersionId('latest');
+          setDocuments([]);
+          setConversations([]);
+          setActiveTab('chat');
+        }}
         activeJobCount={activeJobCount}
         theme={theme}
         onToggleTheme={toggleTheme}
         health={health}
+        mobileOpen={mobileMenuOpen}
+        onCloseMobile={() => setMobileMenuOpen(false)}
       />
 
-      <main className="flex-1 overflow-y-auto relative">
+      <main className="flex flex-1 flex-col overflow-hidden relative min-w-0 z-10">
+        {/* Compact mobile navigation header (hidden on md+ where sidebar is persistent) */}
+        <div className="flex h-14 shrink-0 items-center justify-between glass-sidebar glass-separator-bottom px-3 md:hidden">
+          <button
+            type="button"
+            onClick={() => setMobileMenuOpen(true)}
+            className="glass-icon-btn inline-flex h-9 w-9 items-center justify-center rounded-xl"
+            aria-label="Open navigation menu"
+          >
+            <Menu className="h-5 w-5" />
+          </button>
+          <span className="text-sm font-bold tracking-tight text-slate-900 dark:text-white">
+            Nexora <span className="nexora-gradient-text">AI</span>
+          </span>
+          <div className="w-9" />
+        </div>
+        <div className="flex-1 overflow-y-auto relative">
         <AnimatePresence mode="wait">
           <motion.div
             key={activeTab}
@@ -531,6 +795,8 @@ export default function App() {
                 onSelectVersionId={setSelectedVersionId}
                 useRag={useRag}
                 onToggleRag={setUseRag}
+                godMode={godMode}
+                onToggleGodMode={setGodMode}
                 onSendMessage={(text) => handleSendUnified(text, false)}
                 onStopGeneration={stopGeneration}
                 onConfirmAction={(pendingQuery) => handleSendUnified(pendingQuery, true)}
@@ -542,6 +808,10 @@ export default function App() {
                 onDismissJob={handleDismissJob}
                 onReviewDecision={(j) => setDecisionJob(j)}
                 onOpenReference={(target) => setPreviewTarget(target)}
+                isAdmin={isAdmin}
+                assignedDoc={assignedDoc}
+                assignedDocs={assignedDocs}
+                greeting={greeting}
               />
             )}
 
@@ -550,6 +820,8 @@ export default function App() {
                 documents={documents}
                 onDocumentsChanged={loadDocuments}
                 onUploadFile={handleUploadFile}
+                maxFileSizeMb={uploadConfig?.max_file_size_mb}
+                chunkSizeMb={uploadConfig?.chunk_size_mb}
                 jobs={jobs}
                 onRetryJob={handleRetryJob}
                 onCancelJob={handleCancelJob}
@@ -558,7 +830,14 @@ export default function App() {
                 onOpenReference={(target) => setPreviewTarget(target)}
                 onAskDocumentInChat={handleQuickSelectDocument}
                 onStartOcrRetryJob={handleStartOcrRetryJob}
+                isAdmin={isAdmin}
+                user={user}
+                activeOrgId={activeOrgId}
               />
+            )}
+
+            {activeTab === 'org_admin' && isAdmin && (
+              <OrgAdminView documents={documents} />
             )}
 
             {activeTab === 'tasks' && <TasksView />}
@@ -575,6 +854,9 @@ export default function App() {
                 onToggleRag={setUseRag}
                 documentCount={documents.length}
                 onOpenDocuments={() => setActiveTab('knowledge')}
+                onOpenProfile={() => setProfileOpen(true)}
+                onOpenOrgAdmin={() => setActiveTab('org_admin')}
+                isAdmin={isAdmin}
               />
             )}
           </motion.div>
@@ -582,26 +864,31 @@ export default function App() {
 
         {/* Subtle global toast notification */}
         {toast && (
-          <div className="fixed bottom-5 right-5 z-50 max-w-sm animate-fade-in">
+          <div className="fixed bottom-5 right-5 z-50 max-w-sm animate-scale-in">
             <div
-              className={`flex items-start gap-2.5 rounded-2xl border px-4 py-3 text-xs shadow-lg backdrop-blur ${
+              className={`glass-floating flex items-start gap-2.5 rounded-2xl px-4 py-3 text-xs ${
                 toast.type === 'success'
-                  ? 'border-emerald-200 dark:border-emerald-800 bg-white/95 dark:bg-slate-900/95 text-emerald-800 dark:text-emerald-200'
-                  : 'border-rose-200 dark:border-rose-800 bg-white/95 dark:bg-slate-900/95 text-rose-700 dark:text-rose-300'
+                  ? 'text-emerald-800 dark:text-emerald-200 shadow-[0_18px_40px_-14px_rgba(16,185,129,0.35)]'
+                  : 'text-rose-700 dark:text-rose-200 shadow-[0_18px_40px_-14px_rgba(244,63,94,0.38)]'
               }`}
             >
               {toast.type === 'success' ? (
-                <CheckCircle2 className="h-4 w-4 shrink-0 mt-0.5 text-emerald-500" />
+                <CheckCircle2 className="h-4 w-4 shrink-0 mt-0.5 text-emerald-500 dark:text-emerald-400" />
               ) : (
-                <AlertCircle className="h-4 w-4 shrink-0 mt-0.5 text-rose-500" />
+                <AlertCircle className="h-4 w-4 shrink-0 mt-0.5 text-rose-500 dark:text-rose-400" />
               )}
-              <span className="flex-1 leading-relaxed">{toast.text}</span>
-              <button onClick={() => setToast(null)} className="text-slate-400 hover:text-slate-600">
+              <span className="flex-1 leading-relaxed break-words max-h-32 overflow-y-auto">{toast.text}</span>
+              <button
+                onClick={() => setToast(null)}
+                className="glass-icon-btn rounded-lg p-0.5"
+                aria-label="Dismiss notification"
+              >
                 <X className="h-3.5 w-3.5" />
               </button>
             </div>
           </div>
         )}
+        </div>
       </main>
 
       <DuplicateVersionDialog
@@ -632,6 +919,8 @@ export default function App() {
         onConfirm={handleConfirmDeleteConversation}
         onCancel={() => setDeleteConvTarget(null)}
       />
+
+      <ProfileModal open={profileOpen} onClose={() => setProfileOpen(false)} />
     </div>
   );
 }

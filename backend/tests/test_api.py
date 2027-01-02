@@ -14,9 +14,12 @@ def test_root_and_health_and_settings(client):
 
 
 def test_task_crud_endpoints(client):
+    from datetime import date, timedelta
+
+    future_due = (date.today() + timedelta(days=5)).isoformat()
     created = client.post(
         "/api/tasks",
-        json={"title": "Prepare demo", "priority": "high", "due_date": "2026-12-30"},
+        json={"title": "Prepare demo", "priority": "high", "due_date": future_due},
     )
     assert created.status_code == 201
     task_id = created.json()["id"]

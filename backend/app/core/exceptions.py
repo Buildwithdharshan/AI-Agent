@@ -4,6 +4,7 @@ import logging
 from typing import Any
 
 from fastapi import FastAPI, Request, status
+from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from sqlalchemy.exc import OperationalError, ProgrammingError, SQLAlchemyError
@@ -38,6 +39,18 @@ class NotFoundError(AppError):
         super().__init__(message, status_code=status.HTTP_404_NOT_FOUND, code=code)
 
 
+class DuplicateDocumentError(AppError):
+    """Raised when an organization attempts to upload a document whose content already exists in that organization."""
+
+    def __init__(
+        self,
+        message: str = "This document already exists in your organization.",
+        code: str = "duplicate_document",
+        details: dict[str, Any] | None = None,
+    ) -> None:
+        super().__init__(message, status_code=status.HTTP_409_CONFLICT, code=code, details=details)
+
+
 class ValidationAppError(AppError):
     def __init__(self, message: str, code: str = "validation_error", details: dict[str, Any] | None = None) -> None:
         super().__init__(message, status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, code=code, details=details)
@@ -65,12 +78,16 @@ def register_exception_handlers(app: FastAPI) -> None:
 
     @app.exception_handler(RequestValidationError)
     async def handle_validation_error(_request: Request, exc: RequestValidationError) -> JSONResponse:
+        safe_errors = jsonable_encoder(
+            exc.errors(),
+            custom_encoder={Exception: lambda e: str(e)},
+        )
         return JSONResponse(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             content=_error_payload(
                 "request_validation_error",
                 "Invalid request payload or parameters.",
-                {"errors": exc.errors()},
+                {"errors": safe_errors},
             ),
         )
 

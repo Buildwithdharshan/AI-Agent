@@ -89,6 +89,7 @@ class RagQueryRequest(BaseModel):
     version_number: int | None = None
     top_k: int | None = Field(default=None, ge=1, le=20)
     similarity_threshold: float | None = Field(default=None, ge=0.0, le=1.0)
+    god_mode: bool = False
 
 
 class RagQueryResponse(BaseModel):

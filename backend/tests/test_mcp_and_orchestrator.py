@@ -9,7 +9,7 @@ from app.orchestrator.orchestrator import orchestrator
 @pytest.mark.asyncio
 async def test_mcp_jsonrpc_initialize_list_and_call():
     init = await handle_jsonrpc_message({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
-    assert init["result"]["serverInfo"]["name"] == "agentic-assistant-mcp-server"
+    assert init["result"]["serverInfo"]["name"] == "nexora-ai-mcp-server"
 
     tools = await handle_jsonrpc_message({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
     names = {t["name"] for t in tools["result"]["tools"]}

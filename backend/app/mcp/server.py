@@ -79,53 +79,143 @@ async def _handle_datetime(args: DateTimeToolArgs) -> dict[str, Any]:
     }
 
 
-async def _handle_document_retrieval(args: DocumentRetrievalArgs) -> dict[str, Any]:
+async def _handle_document_retrieval(
+    args: DocumentRetrievalArgs,
+    context: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    from app.services.global_retriever import global_document_retriever
+
+    org_id = context.get("organization_id") if context else None
+    user_id = context.get("user_id") if context else None
+    is_admin = context.get("is_admin") if context else None
+    assigned_doc_id = context.get("assigned_document_id") if context else None
+    assigned_doc_ids = context.get("assigned_document_ids") if context else None
+
+    effective_doc_ids = args.document_ids
+    if is_admin is False:
+        allowed_ids = (
+            [str(d) for d in assigned_doc_ids]
+            if assigned_doc_ids is not None
+            else ([str(assigned_doc_id)] if assigned_doc_id else [])
+        )
+        if not allowed_ids:
+            return {
+                "summary": "No document is currently assigned to your account.",
+                "data": {
+                    "sources": [],
+                    "chunk_texts": [],
+                    "retrieval_backend": "authorization_guard",
+                    "documents_searched": 0,
+                    "contributing_documents": [],
+                    "top_similarity": 0.0,
+                    "status": "no_assigned_document",
+                },
+            }
+        if effective_doc_ids:
+            effective_doc_ids = [str(d) for d in effective_doc_ids if str(d) in set(allowed_ids)]
+            if not effective_doc_ids:
+                return {
+                    "summary": "I don't have access to that document. Please contact your organization administrator.",
+                    "data": {
+                        "sources": [],
+                        "chunk_texts": [],
+                        "retrieval_backend": "authorization_guard",
+                        "documents_searched": 0,
+                        "contributing_documents": [],
+                        "top_similarity": 0.0,
+                        "status": "unauthorized",
+                    },
+                }
+        else:
+            effective_doc_ids = allowed_ids
+
     def _run() -> dict[str, Any]:
         with session_scope() as db:
+            # Global cross-document retrieval when no specific document is manually selected
+            if not effective_doc_ids:
+                res = global_document_retriever.retrieve_global(
+                    db,
+                    question=args.question,
+                    user_id=user_id,
+                    organization_id=org_id,
+                    version_id=args.version_id,
+                    version_number=args.version_number,
+                    top_k=args.top_k,
+                    similarity_threshold=args.similarity_threshold,
+                )
+                return {
+                    "sources": [s.model_dump() for s in res.sources],
+                    "chunk_texts": res.chunk_texts,
+                    "retrieval_backend": res.retrieval_backend,
+                    "documents_searched": res.documents_searched,
+                    "contributing_documents": res.contributing_documents,
+                    "top_similarity": res.top_similarity,
+                    "status": res.status,
+                }
+            # Strict single/selected-document retrieval preserving org, member assignment & V1/V2 isolation
             sources, chunk_texts, backend = rag_service.retrieve(
                 db,
                 question=args.question,
-                document_ids=args.document_ids,
-                version_id=args.version_id,
+                document_ids=effective_doc_ids,
+                version_id=None if is_admin is False else args.version_id,
                 version_number=args.version_number,
                 top_k=args.top_k,
                 similarity_threshold=args.similarity_threshold,
+                organization_id=org_id,
+                user_id=user_id,
             )
             return {
                 "sources": [s.model_dump() for s in sources],
                 "chunk_texts": chunk_texts,
                 "retrieval_backend": backend,
+                "documents_searched": len(effective_doc_ids),
+                "contributing_documents": list({s.filename for s in sources}),
+                "top_similarity": sources[0].score if sources else 0.0,
+                "status": "ok" if sources else "insufficient_evidence",
             }
 
     payload = await asyncio.to_thread(_run)
     count = len(payload["sources"])
     summary = (
-        f"Found {count} relevant detail(s) in your documents."
+        f"Found {count} relevant detail(s) across {len(payload.get('contributing_documents', []))} document(s)."
         if count
         else "I couldn't find matching information in your documents."
     )
     return {"summary": summary, "data": payload}
 
 
-async def _handle_task(args: TaskToolArgs) -> dict[str, Any]:
+async def _handle_task(
+    args: TaskToolArgs,
+    context: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    org_id = context.get("organization_id") if context else None
+    user_id = context.get("user_id") if context else None
+
+    def _in_scope(t: Any) -> bool:
+        if org_id is None and user_id is None:
+            return True
+        return t.organization_id == org_id and t.user_id == user_id
+
     def _run() -> dict[str, Any]:
         with session_scope() as db:
             if args.action == "today":
-                tasks = task_service.get_todays_tasks(db)
+                tasks = [t for t in task_service.get_todays_tasks(db) if _in_scope(t)]
                 return {
                     "summary": f"You have {len(tasks)} task(s) due today.",
                     "data": {"action": "today", "tasks": [task_service.serialize_task(t) for t in tasks]},
                 }
 
             if args.action == "overdue":
-                tasks = task_service.get_overdue_tasks(db)
+                tasks = [t for t in task_service.get_overdue_tasks(db) if _in_scope(t)]
                 return {
                     "summary": f"You have {len(tasks)} overdue task(s).",
                     "data": {"action": "overdue", "tasks": [task_service.serialize_task(t) for t in tasks]},
                 }
 
             if args.action == "recommend_first":
-                first = task_service.get_recommended_first_task(db)
+                all_tasks, _, _ = task_service.list_tasks(db)
+                scoped_active = [t for t in all_tasks if _in_scope(t) and t.status != TaskStatus.completed]
+                first = scoped_active[0] if scoped_active else None
                 if not first:
                     return {
                         "summary": "You have no active tasks right now.",
@@ -139,7 +229,26 @@ async def _handle_task(args: TaskToolArgs) -> dict[str, Any]:
                 }
 
             if args.action == "weekly_summary":
-                summary = task_service.get_weekly_summary(db)
+                if org_id is None and user_id is None:
+                    summary = task_service.get_weekly_summary(db)
+                else:
+                    all_tasks, _, _ = task_service.list_tasks(db)
+                    scoped = [t for t in all_tasks if _in_scope(t)]
+                    completed_cnt = sum(1 for t in scoped if t.status == TaskStatus.completed)
+                    overdue_cnt = sum(1 for t in scoped if t.status == TaskStatus.overdue)
+                    in_prog_cnt = sum(1 for t in scoped if t.status == TaskStatus.in_progress)
+                    high_open_cnt = sum(
+                        1
+                        for t in scoped
+                        if t.status != TaskStatus.completed and t.priority in (TaskPriority.critical, TaskPriority.high)
+                    )
+                    summary = {
+                        "completed_last_7_days": completed_cnt,
+                        "due_next_7_days": [],
+                        "overdue_count": overdue_cnt,
+                        "in_progress_count": in_prog_cnt,
+                        "high_priority_open_count": high_open_cnt,
+                    }
                 return {
                     "summary": (
                         f"Weekly summary: {summary['completed_last_7_days']} completed in the last 7 days, "
@@ -152,9 +261,12 @@ async def _handle_task(args: TaskToolArgs) -> dict[str, Any]:
             if args.action == "list":
                 status_filter = TaskStatus(args.status) if args.status else None
                 priority_filter = TaskPriority(args.priority) if args.priority else None
-                tasks, pending, completed = task_service.list_tasks(
+                raw_tasks, _, _ = task_service.list_tasks(
                     db, status=status_filter, priority=priority_filter
                 )
+                tasks = [t for t in raw_tasks if _in_scope(t)]
+                pending = sum(1 for t in tasks if t.status == TaskStatus.pending)
+                completed = sum(1 for t in tasks if t.status == TaskStatus.completed)
                 return {
                     "summary": f"Found {len(tasks)} task(s) ({pending} pending, {completed} completed).",
                     "data": {
@@ -186,6 +298,12 @@ async def _handle_task(args: TaskToolArgs) -> dict[str, Any]:
                         estimated_minutes=args.estimated_minutes,
                     ),
                 )
+                if org_id is not None or user_id is not None:
+                    created.organization_id = org_id
+                    created.user_id = user_id
+                    db.add(created)
+                    db.commit()
+                    db.refresh(created)
                 due_note = f" (due {created.due_date.isoformat()})" if created.due_date else ""
                 return {
                     "summary": f"Created task '{created.title}' with {created.priority.value} priority{due_note}.",
@@ -194,16 +312,22 @@ async def _handle_task(args: TaskToolArgs) -> dict[str, Any]:
 
             target = None
             if args.task_id:
-                target = task_service.get_task(db, args.task_id)
+                cand = task_service.get_task(db, args.task_id)
+                if _in_scope(cand):
+                    target = cand
+                else:
+                    raise AppError("Task not found.", status_code=404, code="task_not_found")
             elif args.query == "__latest__":
-                target = task_service.get_latest_task(db)
+                all_tasks, _, _ = task_service.list_tasks(db)
+                scoped = [t for t in all_tasks if _in_scope(t)]
+                target = max(scoped, key=lambda t: t.created_at) if scoped else None
                 if target is None:
                     return {
                         "summary": "You don't have any tasks yet.",
                         "data": {"action": "list", "tasks": []},
                     }
             elif args.query:
-                matches = task_service.find_matching_tasks_by_query(db, args.query)
+                matches = [t for t in task_service.find_matching_tasks_by_query(db, args.query) if _in_scope(t)]
                 if len(matches) > 1:
                     return {
                         "summary": f"Found {len(matches)} tasks matching '{args.query}'. Please pick which task you mean.",
@@ -218,7 +342,8 @@ async def _handle_task(args: TaskToolArgs) -> dict[str, Any]:
             if target is None:
                 # For vague delete requests like "delete task", list real DB tasks instead of refusing harshly
                 if args.action == "delete":
-                    all_tasks, _, _ = task_service.list_tasks(db)
+                    raw_all, _, _ = task_service.list_tasks(db)
+                    all_tasks = [t for t in raw_all if _in_scope(t)]
                     if not all_tasks:
                         return {
                             "summary": "You don't have any tasks to delete yet.",
@@ -287,32 +412,106 @@ async def _handle_task(args: TaskToolArgs) -> dict[str, Any]:
     return await asyncio.to_thread(_run)
 
 
-async def _handle_chat_history(args: ChatHistoryToolArgs) -> dict[str, Any]:
+async def _handle_chat_history(
+    args: ChatHistoryToolArgs,
+    context: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    from sqlalchemy import func, or_, select
+    from app.models.conversation import Conversation, Message
+    from app.schemas.chat import ConversationOut
+
+    org_id = context.get("organization_id") if context else None
+    user_id = context.get("user_id") if context else None
+
     def _run() -> dict[str, Any]:
         with session_scope() as db:
+            if org_id is None and user_id is None:
+                if args.action == "rename_previous":
+                    if not args.new_title:
+                        raise AppError("A new title is required to rename a conversation.", status_code=422)
+                    conv = chat_history_service.rename_previous_conversation(db, args.new_title, args.chat_type)
+                    return {
+                        "summary": f"Renamed conversation to '{conv.title}'.",
+                        "data": {"action": "rename_previous", "conversation": conv.model_dump(mode="json")},
+                    }
+                convs = chat_history_service.list_conversations_with_meta(
+                    db, chat_type=args.chat_type, search=args.query
+                )
+                return {
+                    "summary": f"Found {len(convs)} conversation(s).",
+                    "data": {"action": args.action, "conversations": [c.model_dump(mode="json") for c in convs[:15]]},
+                }
+
+            # Strictly private per-user & per-org conversation access (NO admin override!)
+            base_stmt = select(Conversation).where(
+                Conversation.organization_id == org_id,
+                Conversation.user_id == user_id,
+            )
+            if args.chat_type in ("general", "rag"):
+                base_stmt = base_stmt.where(Conversation.chat_type == args.chat_type)
+
             if args.action == "rename_previous":
                 if not args.new_title:
                     raise AppError("A new title is required to rename a conversation.", status_code=422)
-                conv = chat_history_service.rename_previous_conversation(db, args.new_title, args.chat_type)
+                conv = db.scalar(base_stmt.order_by(Conversation.updated_at.desc()).limit(1))
+                if conv is None:
+                    raise AppError("No previous conversation found to rename.", status_code=404, code="conversation_not_found")
+                updated = chat_history_service.rename_conversation(db, conv.id, args.new_title)
                 return {
-                    "summary": f"Renamed conversation to '{conv.title}'.",
-                    "data": {"action": "rename_previous", "conversation": conv.model_dump(mode="json")},
+                    "summary": f"Renamed conversation to '{updated.title}'.",
+                    "data": {"action": "rename_previous", "conversation": updated.model_dump(mode="json")},
                 }
-            convs = chat_history_service.list_conversations_with_meta(
-                db, chat_type=args.chat_type, search=args.query
-            )
+
+            if args.query and args.query.strip():
+                pat = f"%{args.query.strip()}%"
+                own_msg_match = (
+                    select(Message.conversation_id)
+                    .join(Conversation, Conversation.id == Message.conversation_id)
+                    .where(
+                        Conversation.organization_id == org_id,
+                        Conversation.user_id == user_id,
+                        Message.content.ilike(pat),
+                    )
+                )
+                base_stmt = base_stmt.where(or_(Conversation.title.ilike(pat), Conversation.id.in_(own_msg_match)))
+
+            rows = list(db.scalars(base_stmt.order_by(Conversation.updated_at.desc()).limit(15)).all())
+            out = []
+            for c in rows:
+                cnt = int(db.scalar(select(func.count(Message.id)).where(Message.conversation_id == c.id)) or 0)
+                out.append(
+                    ConversationOut(
+                        id=c.id,
+                        title=c.title,
+                        chat_type=c.chat_type or "general",
+                        document_ids_json=c.document_ids_json,
+                        selected_document_id=c.selected_document_id,
+                        selected_version_id=c.selected_version_id,
+                        created_at=c.created_at,
+                        updated_at=c.updated_at,
+                        message_count=cnt,
+                    ).model_dump(mode="json")
+                )
             return {
-                "summary": f"Found {len(convs)} conversation(s).",
-                "data": {"action": args.action, "conversations": [c.model_dump(mode="json") for c in convs[:15]]},
+                "summary": f"Found {len(out)} conversation(s).",
+                "data": {"action": args.action, "conversations": out},
             }
 
     return await asyncio.to_thread(_run)
 
 
-async def _handle_document_mgmt(_args: DocumentMgmtToolArgs) -> dict[str, Any]:
+async def _handle_document_mgmt(
+    _args: DocumentMgmtToolArgs,
+    context: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    org_id = context.get("organization_id") if context else None
+    is_admin = context.get("is_admin") if context else None
+    if is_admin is False:
+        raise AppError("I don't have permission to perform this action.", status_code=403, code="forbidden")
+
     def _run() -> dict[str, Any]:
         with session_scope() as db:
-            docs = rag_service.list_documents(db)
+            docs = rag_service.list_documents(db, organization_id=org_id)
             return {
                 "summary": f"You have {len(docs)} uploaded document(s).",
                 "data": {
@@ -337,11 +536,24 @@ async def _handle_document_mgmt(_args: DocumentMgmtToolArgs) -> dict[str, Any]:
     return await asyncio.to_thread(_run)
 
 
-async def dispatch_mcp_tool(tool_name: str, arguments: dict[str, Any]) -> dict[str, Any]:
-    """Validate arguments (schema + security guard) and execute the requested modular MCP tool."""
-    from app.services.security_guard import validate_tool_arguments_safe
+async def dispatch_mcp_tool(
+    tool_name: str,
+    arguments: dict[str, Any],
+    *,
+    context: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Validate arguments (schema + security guard + RBAC context) and execute the MCP tool."""
+    from app.services.security_guard import tool_permission_validator
 
-    is_safe, safety_err = validate_tool_arguments_safe(tool_name, arguments)
+    is_safe, safety_err = tool_permission_validator.validate_call(
+        tool_name,
+        arguments,
+        user_id=context.get("user_id") if context else None,
+        organization_id=context.get("organization_id") if context else None,
+        is_admin=context.get("is_admin") if context else None,
+        assigned_document_id=context.get("assigned_document_id") if context else None,
+        assigned_document_ids=context.get("assigned_document_ids") if context else None,
+    )
     if not is_safe:
         raise ValueError(safety_err or "Unsafe tool arguments blocked.")
     validated = validate_tool_args(tool_name, arguments)
@@ -353,13 +565,13 @@ async def dispatch_mcp_tool(tool_name: str, arguments: dict[str, Any]) -> dict[s
     if tool_name == "datetime_info":
         return await _handle_datetime(validated)  # type: ignore[arg-type]
     if tool_name == "task_management":
-        return await _handle_task(validated)  # type: ignore[arg-type]
+        return await _handle_task(validated, context=context)  # type: ignore[arg-type]
     if tool_name == "document_retrieval":
-        return await _handle_document_retrieval(validated)  # type: ignore[arg-type]
+        return await _handle_document_retrieval(validated, context=context)  # type: ignore[arg-type]
     if tool_name == "chat_history":
-        return await _handle_chat_history(validated)  # type: ignore[arg-type]
+        return await _handle_chat_history(validated, context=context)  # type: ignore[arg-type]
     if tool_name == "document_management":
-        return await _handle_document_mgmt(validated)  # type: ignore[arg-type]
+        return await _handle_document_mgmt(validated, context=context)  # type: ignore[arg-type]
 
     raise ValueError(f"Unknown MCP tool: '{tool_name}'.")
 
@@ -382,7 +594,7 @@ async def handle_jsonrpc_message(message: dict[str, Any]) -> dict[str, Any] | No
                 "protocolVersion": MCP_PROTOCOL_VERSION,
                 "capabilities": {"tools": {}},
                 "serverInfo": {
-                    "name": "agentic-assistant-mcp-server",
+                    "name": "nexora-ai-mcp-server",
                     "version": "1.0.0",
                 },
             },
@@ -408,8 +620,13 @@ async def handle_jsonrpc_message(message: dict[str, Any]) -> dict[str, Any] | No
     if method == "tools/call":
         name = params.get("name", "")
         arguments = params.get("arguments") or {}
+        tool_context = params.get("_context")
         try:
-            outcome = await dispatch_mcp_tool(name, arguments)
+            outcome = await dispatch_mcp_tool(
+                name,
+                arguments,
+                context=tool_context if isinstance(tool_context, dict) else None,
+            )
             return {
                 "jsonrpc": "2.0",
                 "id": msg_id,

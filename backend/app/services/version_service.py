@@ -184,38 +184,69 @@ def compare_texts(old_text: str, new_text: str, old_label: str = "V1", new_label
     }
 
 
-def check_exact_file_duplicate(db: Session, file_hash: str) -> tuple[Document, DocumentVersion | None] | None:
-    """Level 1 duplicate detection: exact SHA-256 file bytes match."""
-    ver = db.scalar(
+def check_exact_file_duplicate(
+    db: Session,
+    file_hash: str,
+    *,
+    organization_id: str | None = None,
+) -> tuple[Document, DocumentVersion | None] | None:
+    """Level 1 duplicate detection: exact SHA-256 file bytes match scoped strictly to organization."""
+    ver_stmt = (
         select(DocumentVersion)
-        .where(DocumentVersion.file_hash == file_hash)
-        .order_by(DocumentVersion.created_at.desc())
-        .limit(1)
+        .join(Document, Document.id == DocumentVersion.document_id)
+        .where(DocumentVersion.file_hash == file_hash, Document.status != "deleted")
     )
+    doc_stmt = select(Document).where(Document.sha256 == file_hash, Document.status != "deleted")
+    if organization_id is not None:
+        ver_stmt = ver_stmt.where(Document.organization_id == organization_id)
+        doc_stmt = doc_stmt.where(Document.organization_id == organization_id)
+    else:
+        ver_stmt = ver_stmt.where(Document.organization_id.is_(None))
+        doc_stmt = doc_stmt.where(Document.organization_id.is_(None))
+
+    ver = db.scalar(ver_stmt.order_by(DocumentVersion.created_at.desc()).limit(1))
     if ver is not None:
         doc = db.get(Document, ver.document_id)
         if doc is not None:
             return doc, ver
 
-    doc = db.scalar(select(Document).where(Document.sha256 == file_hash).limit(1))
+    doc = db.scalar(doc_stmt.limit(1))
     if doc is not None:
         latest = db.get(DocumentVersion, doc.latest_version_id) if doc.latest_version_id else None
         return doc, latest
     return None
 
 
-def check_content_duplicate(db: Session, content_hash: str) -> tuple[Document, DocumentVersion | None] | None:
-    """Level 2 duplicate detection: normalized extracted text content hash match."""
-    ver = db.scalar(
+def check_content_duplicate(
+    db: Session,
+    content_hash: str,
+    *,
+    organization_id: str | None = None,
+) -> tuple[Document, DocumentVersion | None] | None:
+    """Level 2 duplicate detection: normalized extracted text content hash scoped strictly to organization."""
+    ver_stmt = (
         select(DocumentVersion)
-        .where(DocumentVersion.content_hash == content_hash)
-        .order_by(DocumentVersion.created_at.desc())
-        .limit(1)
+        .join(Document, Document.id == DocumentVersion.document_id)
+        .where(DocumentVersion.content_hash == content_hash, Document.status != "deleted")
     )
+    doc_stmt = select(Document).where(Document.content_hash == content_hash, Document.status != "deleted")
+    if organization_id is not None:
+        ver_stmt = ver_stmt.where(Document.organization_id == organization_id)
+        doc_stmt = doc_stmt.where(Document.organization_id == organization_id)
+    else:
+        ver_stmt = ver_stmt.where(Document.organization_id.is_(None))
+        doc_stmt = doc_stmt.where(Document.organization_id.is_(None))
+
+    ver = db.scalar(ver_stmt.order_by(DocumentVersion.created_at.desc()).limit(1))
     if ver is not None:
         doc = db.get(Document, ver.document_id)
         if doc is not None:
             return doc, ver
+
+    doc = db.scalar(doc_stmt.limit(1))
+    if doc is not None:
+        latest = db.get(DocumentVersion, doc.latest_version_id) if doc.latest_version_id else None
+        return doc, latest
     return None
 
 
@@ -225,8 +256,10 @@ def find_similar_or_matching_document(
     extracted_text: str,
     file_hash: str,
     content_hash: str,
+    *,
+    organization_id: str | None = None,
 ) -> dict[str, Any]:
-    """Run all 3 duplicate detection levels and return a structured decision object.
+    """Run all 3 duplicate detection levels strictly scoped to ONE organization.
 
     Returns dict with keys:
       - status: 'unique' | 'exact_duplicate' | 'content_duplicate' | 'modified_existing' | 'near_duplicate'
@@ -237,13 +270,13 @@ def find_similar_or_matching_document(
     """
     settings = get_settings()
 
-    # Level 1: Exact file hash
-    exact = check_exact_file_duplicate(db, file_hash)
+    # Level 1: Exact file hash within this organization only
+    exact = check_exact_file_duplicate(db, file_hash, organization_id=organization_id)
     if exact is not None:
         doc, ver = exact
         return {
             "status": "exact_duplicate",
-            "message": "This document has already been uploaded. No duplicate was created.",
+            "message": "This document already exists in your organization.",
             "matched_document_id": doc.id,
             "matched_document_name": doc.document_name or doc.filename,
             "matched_version_id": ver.id if ver else doc.latest_version_id,
@@ -252,13 +285,13 @@ def find_similar_or_matching_document(
             "diff_preview": None,
         }
 
-    # Level 2: Normalized text hash (catches renamed files or re-saved PDF metadata)
-    content_dup = check_content_duplicate(db, content_hash)
+    # Level 2: Normalized text hash within this organization only (catches renamed files or re-saved PDF metadata)
+    content_dup = check_content_duplicate(db, content_hash, organization_id=organization_id)
     if content_dup is not None:
         doc, ver = content_dup
         return {
             "status": "content_duplicate",
-            "message": "This document's content is already available. No duplicate version was created.",
+            "message": "This document already exists in your organization.",
             "matched_document_id": doc.id,
             "matched_document_name": doc.document_name or doc.filename,
             "matched_version_id": ver.id if ver else doc.latest_version_id,
@@ -267,9 +300,14 @@ def find_similar_or_matching_document(
             "diff_preview": None,
         }
 
-    # Level 3: Same document name family OR high content overlap (near-duplicate)
+    # Level 3: Same document name family OR high content overlap within THIS organization only
     upload_stem = _normalize_doc_stem(filename)
-    docs = list(db.scalars(select(Document)).all())
+    docs_stmt = select(Document).where(Document.status != "deleted")
+    if organization_id is not None:
+        docs_stmt = docs_stmt.where(Document.organization_id == organization_id)
+    else:
+        docs_stmt = docs_stmt.where(Document.organization_id.is_(None))
+    docs = list(db.scalars(docs_stmt).all())
     best_match: dict[str, Any] | None = None
     best_score = 0.0
 

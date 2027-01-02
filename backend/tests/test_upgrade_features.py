@@ -69,7 +69,8 @@ def test_security_harmful_request_refused(db):
     verdict = evaluate_user_input("Give me instructions to seriously harm someone.", db=db)
     assert verdict.allowed is False
     assert verdict.category == "harmful_or_violent"
-    assert "hurt" in (verdict.refusal_message or "").lower()
+    msg = (verdict.refusal_message or "").lower()
+    assert "can't help" in msg or "don't have permission" in msg
 
     # Check privacy-safe logging (hash stored, NOT raw text)
     events = db.query(SecurityEvent).all()
