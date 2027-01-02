@@ -44,7 +44,8 @@ export function useChatStream({ onConversationUpdated }) {
       selectedDocumentId = null,
       selectedVersionId = null,
       confirmAction = false,
-      godMode = false,
+      provider = null,
+      model = null,
     }) => {
       const trimmed = text.trim();
       if (!trimmed || isStreaming) return null;
@@ -102,7 +103,8 @@ export function useChatStream({ onConversationUpdated }) {
           selectedDocumentId,
           selectedVersionId,
           confirmAction,
-          godMode,
+          provider,
+          model,
           signal: controller.signal,
           onEvent: (evt) => {
             if (isStale()) return;
@@ -177,6 +179,13 @@ export function useChatStream({ onConversationUpdated }) {
                     ? {
                         ...m,
                         content: m.content || `⚠️ ${data.message || 'Generation failed.'}`,
+                        model: data.model ?? m.model,
+                        metadata_json: {
+                          ...m.metadata_json,
+                          error_code: data.code || null,
+                          error_provider: data.provider || provider || null,
+                          error_model: data.model || model || null,
+                        },
                         streaming: false,
                         isError: true,
                       }

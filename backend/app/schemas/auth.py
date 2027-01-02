@@ -96,6 +96,10 @@ class OrganizationSummary(BaseModel):
     role: Literal["admin", "member"]
     permissions: list[str]
     is_active: bool = True
+    lifecycle_status: str = "active"
+    owner_user_id: str | None = None
+    archived_at: datetime | None = None
+    purge_after_at: datetime | None = None
     created_at: datetime
 
 
@@ -143,6 +147,50 @@ class PasswordResetConfirmRequest(BaseModel):
 class OrganizationCreateRequest(BaseModel):
     name: str = Field(..., min_length=2, max_length=160)
     description: str | None = Field(default=None, max_length=500)
+    parent_organization_id: str | None = Field(default=None, max_length=64)
+
+
+class TransferOwnershipRequest(BaseModel):
+    new_owner_user_id: str = Field(..., min_length=1, max_length=64)
+
+
+class ManagedOrganizationOut(BaseModel):
+    id: str
+    name: str
+    display_name: str | None = None
+    slug: str
+    description: str | None = None
+    lifecycle_status: str = "active"
+    is_active: bool = True
+    owner_user_id: str | None = None
+    owner_name: str | None = None
+    owner_email: str | None = None
+    archived_at: datetime | None = None
+    purge_after_at: datetime | None = None
+    member_count: int = 0
+    document_count: int = 0
+    managed_count: int = 0
+    can_switch: bool = False
+    can_archive: bool = False
+    can_restore: bool = False
+    can_delete: bool = False
+    can_transfer_ownership: bool = False
+    created_at: datetime
+
+
+class OrganizationDependenciesOut(BaseModel):
+    organization_id: str
+    organization_name: str
+    lifecycle_status: str
+    can_archive: bool
+    can_restore: bool
+    can_delete: bool
+    archive_blockers: list[str] = Field(default_factory=list)
+    restore_blockers: list[str] = Field(default_factory=list)
+    delete_blockers: list[str] = Field(default_factory=list)
+    in_recovery_period: bool = False
+    purge_after_at: datetime | None = None
+    counts: dict[str, int] = Field(default_factory=dict)
 
 
 class OrganizationUpdateRequest(BaseModel):

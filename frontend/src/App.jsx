@@ -38,6 +38,7 @@ export default function App() {
   const [assignedDoc, setAssignedDoc] = useState(null);
   const [assignedDocs, setAssignedDocs] = useState([]);
   const [greeting, setGreeting] = useState(null);
+  const [greetingUserName, setGreetingUserName] = useState(null);
   const [profileOpen, setProfileOpen] = useState(false);
   const [uploadConfig, setUploadConfig] = useState({ max_file_size_mb: 500, chunk_size_mb: 5 });
   const { theme, toggleTheme } = useTheme();
@@ -59,8 +60,8 @@ export default function App() {
   const [selectedDocId, setSelectedDocId] = useState(null);
   const [selectedVersionId, setSelectedVersionId] = useState('latest');
   const [documents, setDocuments] = useState([]);
-  const [useRag, setUseRag] = useState(true);
-  const [godMode, setGodMode] = useState(false);
+  const [availableModels, setAvailableModels] = useState([]);
+  const [selectedModelKey, setSelectedModelKey] = useState('');
   const [deleteConvTarget, setDeleteConvTarget] = useState(null);
   const [toast, setToast] = useState(null);
 
@@ -213,9 +214,9 @@ export default function App() {
       setDocuments([]);
       setAssignedDoc(null);
       setGreeting(null);
+      setGreetingUserName(null);
       setSelectedDocId(null);
       setSelectedVersionId('latest');
-      setGodMode(false);
       setSearchQuery('');
       setJobs([]);
       setDecisionJob(null);
@@ -320,6 +321,7 @@ export default function App() {
   useEffect(() => {
     if (!isAuthenticated || !user?.id) {
       setGreeting(null);
+      setGreetingUserName(null);
       return;
     }
     const epochAtStart = getSessionEpoch();
@@ -327,8 +329,9 @@ export default function App() {
     api
       .getGreeting(localHour)
       .then((res) => {
-        if (getSessionEpoch() === epochAtStart && res?.greeting) {
-          setGreeting(res.greeting);
+        if (getSessionEpoch() === epochAtStart) {
+          if (res?.greeting) setGreeting(res.greeting);
+          setGreetingUserName(res?.user_display_name || null);
         }
       })
       .catch(() => {});
@@ -343,6 +346,29 @@ export default function App() {
     activeOrg?.name,
     orgVersion,
   ]);
+
+  const loadChatModels = useCallback(async () => {
+    if (!isAuthenticated) return;
+    try {
+      const list = await api.listChatModels();
+      if (Array.isArray(list)) {
+        setAvailableModels(list);
+        setSelectedModelKey((prev) => {
+          // Never silently switch away from a model the user explicitly selected
+          // (even if a refresh reports it temporarily unavailable).
+          if (prev && list.some((m) => m.id === prev)) return prev;
+          const firstAvail = list.find((m) => m.available) || list[0];
+          return firstAvail ? firstAvail.id : '';
+        });
+      }
+    } catch {
+      // ignore if offline
+    }
+  }, [isAuthenticated]);
+
+  useEffect(() => {
+    loadChatModels();
+  }, [loadChatModels]);
 
   useEffect(() => {
     getUploadConfig()
@@ -631,17 +657,22 @@ export default function App() {
     const isDocSelected = Boolean(selectedDocId);
     const epochAtStart = getSessionEpoch();
     const userIdAtStart = user?.id;
+    const chosenModel = availableModels.find((m) => m.id === selectedModelKey) || null;
+    const keySep = selectedModelKey ? selectedModelKey.indexOf(':') : -1;
+    const fallbackProvider = keySep > 0 ? selectedModelKey.slice(0, keySep) : null;
+    const fallbackModelId = keySep > 0 ? selectedModelKey.slice(keySep + 1) : null;
     const newId = await sendMessage({
       text,
       conversationId: activeConversationId,
-      // Independent per-message classification: never force sticky RAG for unrelated questions.
+      // Independent per-message classification: Auto RAG stays enabled internally; never force sticky RAG.
       chatType: 'general',
-      useRag: isDocSelected ? true : useRag,
+      useRag: true,
       documentIds: isDocSelected ? [selectedDocId] : null,
       selectedDocumentId: isDocSelected ? selectedDocId : null,
       selectedVersionId: isDocSelected ? (selectedVersionId || 'latest') : null,
       confirmAction,
-      godMode,
+      provider: chosenModel?.provider || fallbackProvider || null,
+      model: chosenModel?.model_id || fallbackModelId || null,
     });
     if (getSessionEpoch() !== epochAtStart || getActiveUserId() !== userIdAtStart) return;
     if (newId && newId !== activeConversationId) {
@@ -793,10 +824,10 @@ export default function App() {
                 onSelectDocId={setSelectedDocId}
                 selectedVersionId={selectedVersionId}
                 onSelectVersionId={setSelectedVersionId}
-                useRag={useRag}
-                onToggleRag={setUseRag}
-                godMode={godMode}
-                onToggleGodMode={setGodMode}
+                availableModels={availableModels}
+                selectedModelKey={selectedModelKey}
+                onSelectModelKey={setSelectedModelKey}
+                onRefreshModels={loadChatModels}
                 onSendMessage={(text) => handleSendUnified(text, false)}
                 onStopGeneration={stopGeneration}
                 onConfirmAction={(pendingQuery) => handleSendUnified(pendingQuery, true)}
@@ -812,6 +843,13 @@ export default function App() {
                 assignedDoc={assignedDoc}
                 assignedDocs={assignedDocs}
                 greeting={greeting}
+                userName={(
+                  user?.display_name ||
+                  user?.first_name ||
+                  user?.full_name ||
+                  greetingUserName ||
+                  ''
+                ).trim()}
               />
             )}
 
@@ -850,8 +888,6 @@ export default function App() {
                 onRefreshHealth={loadHealth}
                 theme={theme}
                 onToggleTheme={toggleTheme}
-                useRag={useRag}
-                onToggleRag={setUseRag}
                 documentCount={documents.length}
                 onOpenDocuments={() => setActiveTab('knowledge')}
                 onOpenProfile={() => setProfileOpen(true)}

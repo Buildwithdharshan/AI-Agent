@@ -4,16 +4,17 @@ import json
 import logging
 from collections.abc import AsyncIterator
 from datetime import datetime, timezone
+from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from fastapi import APIRouter, Depends, Header, Query, Response, status
+from fastapi import APIRouter, Depends, File, Header, Query, Response, UploadFile, status
 from fastapi.responses import StreamingResponse
 from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
 from app.api.deps import TenantContext, get_db, get_optional_tenant_context
 from app.core.config import get_settings
-from app.core.exceptions import NotFoundError, ValidationAppError
+from app.core.exceptions import AppError, NotFoundError, ValidationAppError
 from app.models.conversation import Conversation, Message
 from app.models.document import Document
 from app.models.tenant import Organization, User
@@ -32,9 +33,39 @@ from app.schemas.chat import (
 from pydantic import BaseModel, Field
 from app.services import chat_history_service
 from app.services.auth_service import ForbiddenError, document_assignment_service
+from app.services.llm_providers import groq_llm_service, llm_provider_registry
 
 logger = logging.getLogger(__name__)
 router = APIRouter(tags=["Chat & Conversations"])
+
+_ALLOWED_AUDIO_EXTENSIONS = {
+    ".webm": "audio/webm",
+    ".wav": "audio/wav",
+    ".mp3": "audio/mpeg",
+    ".m4a": "audio/mp4",
+    ".ogg": "audio/ogg",
+    ".flac": "audio/flac",
+    ".mp4": "audio/mp4",
+    ".mpeg": "audio/mpeg",
+    ".mpga": "audio/mpeg",
+}
+_ALLOWED_AUDIO_MIME_TYPES = {
+    "audio/webm",
+    "video/webm",
+    "audio/wav",
+    "audio/x-wav",
+    "audio/wave",
+    "audio/mpeg",
+    "audio/mp3",
+    "audio/mp4",
+    "audio/x-m4a",
+    "audio/m4a",
+    "audio/ogg",
+    "audio/opus",
+    "audio/flac",
+    "audio/x-flac",
+    "application/octet-stream",
+}
 
 
 class ConversationMessageCreate(BaseModel):
@@ -44,6 +75,8 @@ class ConversationMessageCreate(BaseModel):
     selected_document_id: str | None = None
     selected_version_id: str | None = None
     confirm_action: bool = False
+    provider: str | None = Field(default=None, max_length=32)
+    model: str | None = Field(default=None, max_length=120)
 
 
 def _derive_title(text: str) -> str:
@@ -159,6 +192,69 @@ def _greeting_for_hour(hour: int) -> str:
     if 17 <= hour < 22:
         return "Good evening"
     return "Hello"
+
+
+@router.get("/chat/models")
+async def list_chat_models(
+    _ctx: TenantContext | None = Depends(get_optional_tenant_context),
+) -> list[dict]:
+    """List allowlisted LLM models with live API availability status (never exposes secrets)."""
+    return await llm_provider_registry.list_models_with_status()
+
+
+@router.post("/chat/transcribe")
+async def transcribe_voice_input(
+    file: UploadFile = File(...),
+    _ctx: TenantContext | None = Depends(get_optional_tenant_context),
+) -> dict:
+    """Transcribe spoken audio with automatic language detection (English, Tamil, Hindi, etc.).
+
+    Processes audio strictly in memory (never written to disk). Requires authentication
+    when AUTH_REQUIRED is enabled.
+    """
+    raw_name = Path(file.filename or "recording.webm").name
+    ext = Path(raw_name).suffix.lower()
+    if ext not in _ALLOWED_AUDIO_EXTENSIONS:
+        raise AppError(
+            "Unsupported audio format. Please record or upload a WebM, WAV, MP3, M4A, OGG, or FLAC clip.",
+            status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
+            code="unsupported_audio_type",
+        )
+
+    normalized_mime = (file.content_type or "").split(";", 1)[0].strip().lower()
+    if normalized_mime and normalized_mime not in _ALLOWED_AUDIO_MIME_TYPES:
+        raise AppError(
+            "Unsupported audio content type.",
+            status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
+            code="unsupported_audio_mime",
+        )
+
+    max_bytes = get_settings().groq_transcription_max_bytes
+    audio_bytes = await file.read(max_bytes + 1)
+    if not audio_bytes:
+        raise AppError(
+            "No audio was captured. Please speak clearly and try again.",
+            status_code=status.HTTP_400_BAD_REQUEST,
+            code="empty_audio",
+        )
+    if len(audio_bytes) > max_bytes:
+        raise AppError(
+            f"Audio clip exceeds the maximum allowed size ({max_bytes // (1024 * 1024)} MB).",
+            status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+            code="audio_too_large",
+        )
+
+    safe_filename = f"recording{ext}"
+    upload_mime = (
+        _ALLOWED_AUDIO_EXTENSIONS[ext]
+        if not normalized_mime or normalized_mime in ("application/octet-stream", "video/webm")
+        else normalized_mime
+    )
+    return await groq_llm_service.transcribe_audio(
+        audio_bytes,
+        filename=safe_filename,
+        content_type=upload_mime,
+    )
 
 
 @router.get("/chat/greeting")
@@ -411,6 +507,8 @@ async def send_message_in_conversation(
         selected_document_id=payload.selected_document_id,
         selected_version_id=payload.selected_version_id,
         confirm_action=payload.confirm_action,
+        provider=payload.provider,
+        model=payload.model,
     )
     return await chat_once(chat_payload, ctx=ctx, db=db)
 
@@ -530,6 +628,14 @@ async def chat_once(
         resolved_ver_id = payload.selected_version_id if payload.selected_version_id is not None else None
         is_strict_rag = bool(explicit_req_docs)
 
+    logger.info(
+        "chat_request conversation_id=%s endpoint=/api/chat requested_provider=%s requested_model=%s has_selected_docs=%s",
+        conv.id,
+        payload.provider or "default",
+        payload.model or "default",
+        bool(resolved_doc_ids),
+    )
+
     result = await orchestrator.run_sync(
         db=db,
         user_query=payload.message.strip(),
@@ -542,6 +648,8 @@ async def chat_once(
         force_rag=is_strict_rag,
         tenant_ctx=ctx,
         god_mode=bool(payload.god_mode),
+        provider=payload.provider,
+        model=payload.model,
     )
 
     sources_models = [
@@ -626,6 +734,14 @@ async def chat_stream(
         active_ver_id = payload.selected_version_id if payload.selected_version_id is not None else None
         is_strict_rag = bool(explicit_req_docs)
 
+    logger.info(
+        "chat_request conversation_id=%s endpoint=/api/chat/stream requested_provider=%s requested_model=%s has_selected_docs=%s",
+        conv.id,
+        payload.provider or "default",
+        payload.model or "default",
+        bool(active_doc_ids),
+    )
+
     async def event_generator() -> AsyncIterator[str]:
         collected_tokens: list[str] = []
         final_event_data: dict | None = None
@@ -642,6 +758,8 @@ async def chat_stream(
                 force_rag=is_strict_rag,
                 tenant_ctx=ctx,
                 god_mode=bool(payload.god_mode),
+                provider=payload.provider,
+                model=payload.model,
             ):
                 if event["type"] == "token":
                     collected_tokens.append(event["data"].get("token", ""))

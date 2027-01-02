@@ -41,6 +41,33 @@ export function MessageBubble({
   const sourceType = message.metadata_json?.source_type;
   const retrievalConfidence = message.metadata_json?.retrieval_confidence;
 
+  const resolveModelLabel = () => {
+    const meta = message.metadata_json || {};
+    if (meta.model_label) return meta.model_label;
+    if (meta.provider_label && meta.model_display_name) {
+      return `${meta.provider_label} · ${meta.model_display_name}`;
+    }
+    const raw = (message.model || '').trim();
+    if (!raw) return null;
+    if (
+      raw === 'security_guard' ||
+      raw === 'authorization_guard' ||
+      raw === 'memory_manager' ||
+      raw === 'router' ||
+      raw === 'version_diff' ||
+      raw.startsWith('mcp:')
+    ) {
+      return null;
+    }
+    if (raw === 'openai/gpt-oss-120b') return 'Groq · GPT-OSS 120B';
+    if (raw.startsWith('groq:')) return `Groq · ${raw.slice(5)}`;
+    if (raw.startsWith('ollama:')) return `Ollama · ${raw.slice(7)}`;
+    if (raw.toLowerCase().includes('qwen')) return `Ollama · ${raw}`;
+    if (meta.provider_label) return `${meta.provider_label} · ${raw}`;
+    return raw;
+  };
+  const executedModelLabel = !isUser && !message.isError ? resolveModelLabel() : null;
+
   const SOURCE_BADGE = {
     documents: {
       label:
@@ -52,7 +79,7 @@ export function MessageBubble({
       cls: 'bg-[#01e5d4]/14 text-teal-800 dark:text-[#5eead4]',
     },
     general_ai: {
-      label: 'General AI (Qwen)',
+      label: executedModelLabel || 'General AI',
       cls: 'bg-[#5886c1]/16 text-blue-800 dark:text-[#93c5fd]',
     },
     tasks: {
@@ -81,6 +108,9 @@ export function MessageBubble({
     },
   };
   const activeSourceBadge = !isUser && sourceType ? SOURCE_BADGE[sourceType] : null;
+  const showSeparateModelBadge = Boolean(
+    !isUser && executedModelLabel && sourceType !== 'general_ai'
+  );
 
   return (
     <div className={`flex gap-3.5 animate-fade-in ${isUser ? 'justify-end' : 'justify-start'}`}>
@@ -161,13 +191,18 @@ export function MessageBubble({
 
         {!isUser && versionDiff && <VersionDiffView diff={versionDiff} />}
 
-        {!isUser && (activeSourceBadge || message.metadata_json?.rag_status === 'answered_from_document') && (
+        {!isUser && (activeSourceBadge || showSeparateModelBadge || message.metadata_json?.rag_status === 'answered_from_document') && (
           <div className="flex flex-wrap items-center gap-2 pt-0.5">
             {activeSourceBadge && (
               <span className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-[10px] font-semibold ${activeSourceBadge.cls}`}>
                 {sourceType === 'documents' && <BookOpen className="h-3 w-3" />}
                 {sourceType === 'security_guard' && <ShieldCheck className="h-3 w-3" />}
                 {activeSourceBadge.label}
+              </span>
+            )}
+            {showSeparateModelBadge && (
+              <span className="inline-flex items-center gap-1.5 rounded-full bg-[#5886c1]/16 px-2.5 py-1 text-[10px] font-semibold text-blue-800 dark:text-[#93c5fd]">
+                {executedModelLabel}
               </span>
             )}
             {message.metadata_json?.rag_status === 'answered_from_document' &&

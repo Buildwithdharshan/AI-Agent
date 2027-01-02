@@ -20,6 +20,7 @@ import {
 import { useAuth } from '../context/AuthContext';
 import { saasApi } from '../lib/saasApi';
 import { MemberDocumentPickerModal } from './MemberDocumentPickerModal';
+import { OrgLifecyclePanel } from './OrgLifecyclePanel';
 
 function generateSecureTempPassword() {
   const charset = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789!@#$%&*';
@@ -33,7 +34,7 @@ function generateSecureTempPassword() {
 }
 
 export function OrgAdminView({ documents = [] }) {
-  const { activeOrgId, activeOrg, isAdmin, user, refreshProfile } = useAuth();
+  const { activeOrgId, activeOrg, isAdmin, user, refreshProfile, switchOrganization } = useAuth();
   const [overview, setOverview] = useState(null);
   const [orgDetails, setOrgDetails] = useState(null);
   const [editingOrg, setEditingOrg] = useState(false);
@@ -546,6 +547,22 @@ export function OrgAdminView({ documents = [] }) {
           </form>
         )}
       </div>
+
+      {/* Organizations & Archive Lifecycle */}
+      <OrgLifecyclePanel
+        activeOrgId={activeOrgId}
+        activeOrgDetails={orgDetails}
+        members={members}
+        onOrgChanged={async () => {
+          await refreshProfile();
+          await loadAll();
+        }}
+        onSwitchOrg={async (targetOrgId) => {
+          await switchOrganization(targetOrgId);
+        }}
+        onStatus={setStatus}
+        onError={setError}
+      />
 
       {/* Organization Members List */}
       <div className="glass-card rounded-3xl overflow-hidden">

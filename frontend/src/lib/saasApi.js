@@ -183,12 +183,54 @@ export const saasApi = {
   listOrganizations: () =>
     fetch(`${API_BASE}/organizations`, { headers: authHeaders() }).then(parseJson),
 
-  createOrganization: (name, description = '') =>
+  createOrganization: (name, description = '', parentOrganizationId = null) =>
     fetch(`${API_BASE}/organizations`, {
       method: 'POST',
       headers: authHeaders({ 'Content-Type': 'application/json' }),
-      body: JSON.stringify({ name, description: description || null }),
+      body: JSON.stringify({
+        name,
+        description: description || null,
+        ...(parentOrganizationId ? { parent_organization_id: parentOrganizationId } : {}),
+      }),
     }).then(parseJson),
+
+  listManagedOrganizations: (orgId, includeArchived = true) =>
+    fetch(`${API_BASE}/organizations/${orgId}/managed${includeArchived ? '?include_archived=true' : '?include_archived=false'}`, {
+      headers: authHeaders(),
+    }).then(parseJson),
+
+  getOrganizationDependencies: (orgId) =>
+    fetch(`${API_BASE}/organizations/${orgId}/dependencies`, {
+      headers: authHeaders(),
+    }).then(parseJson),
+
+  archiveOrganization: (orgId) =>
+    fetch(`${API_BASE}/organizations/${orgId}/archive`, {
+      method: 'POST',
+      headers: authHeaders(),
+    }).then(parseJson),
+
+  restoreOrganization: (orgId) =>
+    fetch(`${API_BASE}/organizations/${orgId}/restore`, {
+      method: 'POST',
+      headers: authHeaders(),
+    }).then(parseJson),
+
+  transferOrganizationOwnership: (orgId, new_owner_user_id) =>
+    fetch(`${API_BASE}/organizations/${orgId}/transfer-ownership`, {
+      method: 'POST',
+      headers: authHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify({ new_owner_user_id }),
+    }).then(parseJson),
+
+  deleteOrganizationPermanently: (orgId, confirmName, confirmEarlyPurge = false) => {
+    const params = new URLSearchParams({ confirm_name: confirmName });
+    if (confirmEarlyPurge) params.set('confirm_early_purge', 'true');
+    return fetch(`${API_BASE}/organizations/${orgId}?${params.toString()}`, {
+      method: 'DELETE',
+      headers: authHeaders(),
+    }).then(parseJson);
+  },
 
   switchOrganization: (orgId) =>
     fetch(`${API_BASE}/organizations/${orgId}/switch`, {

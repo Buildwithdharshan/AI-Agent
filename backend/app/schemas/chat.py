@@ -44,6 +44,8 @@ class ChatRequest(BaseModel):
     selected_version_id: str | None = None
     confirm_action: bool = False
     god_mode: bool = False
+    provider: str | None = Field(default=None, max_length=32)
+    model: str | None = Field(default=None, max_length=120)
 
 
 class ConversationCreate(BaseModel):

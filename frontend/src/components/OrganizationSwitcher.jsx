@@ -37,7 +37,7 @@ export function OrganizationSwitcher({ collapsed = false, onSwitched }) {
     setBusy(true);
     setError('');
     try {
-      const org = await createOrganization(name.trim(), desc.trim());
+      const org = await createOrganization(name.trim(), desc.trim(), activeOrgId || null);
       setName('');
       setDesc('');
       setShowCreate(false);

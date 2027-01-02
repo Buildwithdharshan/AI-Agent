@@ -40,8 +40,6 @@ export function SettingsView({
   onRefreshHealth,
   theme,
   onToggleTheme,
-  useRag,
-  onToggleRag,
   documentCount = 0,
   onOpenDocuments,
   onOpenProfile,
@@ -215,27 +213,14 @@ export function SettingsView({
             <div>
               <div className="text-sm font-semibold text-slate-900 dark:text-white">Automatic Document Search</div>
               <div className="text-xs text-slate-500 dark:text-[#8ea9d0]">
-                Look up your uploaded documents automatically when helpful.
+                Automatically searches your authorized documents when needed.
               </div>
             </div>
           </div>
-          <button
-            onClick={() => onToggleRag?.(!useRag)}
-            className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-all duration-200 ${
-              useRag
-                ? 'bg-gradient-to-r from-[#01e5d4] to-[#8b5cf6] shadow-nexora-cyan'
-                : 'bg-slate-300/80 dark:bg-white/[0.12]'
-            }`}
-            role="switch"
-            aria-checked={Boolean(useRag)}
-            aria-label="Toggle automatic document search"
-          >
-            <span
-              className={`inline-block h-4 w-4 transform rounded-full bg-white shadow transition-transform ${
-                useRag ? 'translate-x-6' : 'translate-x-1'
-              }`}
-            />
-          </button>
+          <span className="inline-flex shrink-0 items-center gap-1.5 rounded-full bg-teal-500/14 px-3 py-1 text-[11px] font-semibold text-teal-700 dark:text-[#01e5d4]">
+            <span className="h-1.5 w-1.5 rounded-full bg-[#01e5d4]" aria-hidden="true" />
+            Always on
+          </span>
         </div>
 
         <div className="flex items-center justify-between gap-4 p-5">

@@ -495,6 +495,79 @@
   }
 }
 
+@keyframes nexora-greeting-rise {
+  from {
+    opacity: 0;
+    transform: translateY(10px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes nexora-wave {
+  0%, 100% {
+    transform: rotate(0deg);
+  }
+  20% {
+    transform: rotate(14deg);
+  }
+  40% {
+    transform: rotate(-8deg);
+  }
+  60% {
+    transform: rotate(10deg);
+  }
+  80% {
+    transform: rotate(-4deg);
+  }
+}
+
+@keyframes nexora-mic-pulse {
+  0%, 100% {
+    box-shadow: 0 0 0 0 rgba(1, 229, 212, 0.45), 0 0 18px -2px rgba(1, 229, 212, 0.55);
+  }
+  50% {
+    box-shadow: 0 0 0 6px rgba(1, 229, 212, 0.08), 0 0 24px 0 rgba(1, 229, 212, 0.68);
+  }
+}
+
+@keyframes nexora-waveform {
+  0%, 100% {
+    transform: scaleY(0.32);
+    opacity: 0.55;
+  }
+  50% {
+    transform: scaleY(1);
+    opacity: 1;
+  }
+}
+
+.nexora-mic-active {
+  background: rgba(1, 229, 212, 0.16);
+  color: #0f766e;
+  animation: nexora-mic-pulse 1.5s ease-in-out infinite;
+}
+
+.dark .nexora-mic-active {
+  background: rgba(1, 229, 212, 0.18);
+  color: #01e5d4;
+}
+
+.nexora-waveform-bar {
+  width: 2.5px;
+  height: 14px;
+  border-radius: 9999px;
+  background: linear-gradient(180deg, #01e5d4 0%, #5886c1 100%);
+  transform-origin: center;
+  animation: nexora-waveform 0.9s ease-in-out infinite;
+}
+
+.nexora-composer-recording {
+  box-shadow: var(--shadow-floating), 0 0 0 1.5px rgba(1, 229, 212, 0.52), 0 0 28px -4px rgba(1, 229, 212, 0.35);
+}
+
 .nexora-orb-float {
   animation: nexora-float 6.5s ease-in-out infinite;
 }
@@ -511,6 +584,16 @@
   animation: nexora-spin-slow 34s linear infinite reverse;
 }
 
+.nexora-greeting-enter {
+  animation: nexora-greeting-rise 0.42s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.nexora-wave {
+  display: inline-block;
+  transform-origin: 72% 72%;
+  animation: nexora-wave 1s cubic-bezier(0.22, 1, 0.36, 1) 0.45s 1 both;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .animate-fade-in,
   .animate-scale-in,
@@ -520,8 +603,17 @@
   .nexora-orb-float,
   .nexora-ambient-pulse,
   .nexora-ring-spin,
-  .nexora-ring-spin-reverse {
+  .nexora-ring-spin-reverse,
+  .nexora-greeting-enter,
+  .nexora-wave,
+  .nexora-mic-active,
+  .nexora-waveform-bar {
     animation: none !important;
+  }
+
+  .nexora-greeting-enter {
+    opacity: 1 !important;
+    transform: none !important;
   }
 
   .glass-card-interactive,

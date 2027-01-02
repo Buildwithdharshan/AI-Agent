@@ -39,12 +39,15 @@ from app.schemas.auth import (
     AuditLogOut,
     CreateMemberRequest,
     InviteMemberRequest,
+    ManagedOrganizationOut,
     MemberAssignmentOut,
     OrganizationCreateRequest,
+    OrganizationDependenciesOut,
     OrganizationMemberOut,
     OrganizationSummary,
     OrganizationUpdateRequest,
     SetMemberAssignmentsRequest,
+    TransferOwnershipRequest,
     UpdateMemberRequest,
 )
 from app.services.auth_service import (
@@ -108,6 +111,7 @@ def create_organization(
         owner_user=user,
         name=payload.name,
         description=payload.description,
+        parent_organization_id=payload.parent_organization_id,
         session=session,
     )
     orgs = authentication_service.list_user_organizations(db, user.id)
@@ -153,6 +157,17 @@ def get_organization(
         "permissions": sorted(ctx.permissions),
         "settings_json": (org.settings_json or {}) if ctx.is_admin else {},
         "is_active": org.is_active,
+        "lifecycle_status": org.lifecycle_status or ("active" if org.is_active else "archived"),
+        "owner_user_id": org.owner_user_id,
+        "archived_at": org.archived_at.isoformat() if org.archived_at else None,
+        "purge_after_at": org.purge_after_at.isoformat() if org.purge_after_at else None,
+        "can_archive": tenant_isolation_service.can_archive_or_delete_organization(db, ctx.user_id, org.id)
+        and org.lifecycle_status == "active",
+        "can_restore": tenant_isolation_service.can_archive_or_delete_organization(db, ctx.user_id, org.id)
+        and org.lifecycle_status != "active",
+        "can_delete": tenant_isolation_service.can_archive_or_delete_organization(db, ctx.user_id, org.id)
+        and org.lifecycle_status != "active",
+        "can_transfer_ownership": tenant_isolation_service.can_transfer_ownership(db, ctx.user_id, org.id),
         "created_at": org.created_at.isoformat() if org.created_at else None,
     }
 
@@ -494,6 +509,16 @@ def update_member(
         raise NotFoundError("Member not found in this organization.", code="member_not_found")
 
     new_role = payload.role if payload.role is not None else mem.role
+    org = db.get(Organization, ctx.organization_id)
+    if (
+        org is not None
+        and org.owner_user_id == member_user_id
+        and (new_role != ROLE_ADMIN or payload.status in ("disabled", "suspended"))
+    ):
+        raise ValidationAppError(
+            "Transfer organization ownership to another administrator before demoting or disabling the owner.",
+            code="owner_transfer_required",
+        )
     if mem.role == ROLE_ADMIN and (new_role != ROLE_ADMIN or payload.status in ("disabled", "suspended")):
         admin_count = int(
             db.scalar(
@@ -589,6 +614,12 @@ def remove_member(
     )
     if mem is None:
         raise NotFoundError("Member not found in this organization.", code="member_not_found")
+    org = db.get(Organization, ctx.organization_id)
+    if org is not None and org.owner_user_id == member_user_id:
+        raise ValidationAppError(
+            "Transfer organization ownership to another administrator before removing the owner.",
+            code="owner_transfer_required",
+        )
     if mem.role == ROLE_ADMIN and mem.status == "active":
         admin_count = int(
             db.scalar(
@@ -825,6 +856,125 @@ def get_my_assignment(
         "document": serialized[0] if serialized else None,
         "documents": serialized,
     }
+
+
+# ---- Organization Lifecycle, Managed Organizations & Ownership Transfer ----
+
+@router.get("/{org_id}/managed", response_model=list[ManagedOrganizationOut])
+def list_managed_organizations(
+    org_id: str,
+    include_archived: bool = Query(default=True),
+    auth: tuple[User, AuthSession] = Depends(get_current_session),
+    db: Session = Depends(get_db),
+) -> list[ManagedOrganizationOut]:
+    ctx = _require_org_ctx(org_id, auth, db, permission=PERM_ORGANIZATION_MANAGE)
+    items = tenant_isolation_service.list_managed_organizations(
+        db,
+        actor_user_id=ctx.user_id,
+        root_org_id=ctx.organization_id,
+        include_archived=include_archived,
+    )
+    return [ManagedOrganizationOut(**item) for item in items]
+
+
+@router.get("/{org_id}/dependencies", response_model=OrganizationDependenciesOut)
+def get_organization_dependencies(
+    org_id: str,
+    auth: tuple[User, AuthSession] = Depends(get_current_session),
+    db: Session = Depends(get_db),
+) -> OrganizationDependenciesOut:
+    user, _session = auth
+    if not (
+        tenant_isolation_service.can_manage_organization(db, user.id, org_id)
+        or tenant_isolation_service.can_archive_or_delete_organization(db, user.id, org_id)
+    ):
+        raise ForbiddenError(
+            "You do not have permission to inspect dependencies for this organization.",
+            code="org_access_denied",
+        )
+    info = tenant_isolation_service.get_organization_dependencies(
+        db, actor_user_id=user.id, target_org_id=org_id
+    )
+    return OrganizationDependenciesOut(**info)
+
+
+@router.post("/{org_id}/archive")
+def archive_organization(
+    org_id: str,
+    auth: tuple[User, AuthSession] = Depends(get_current_session),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    user, _session = auth
+    org = tenant_isolation_service.archive_organization(
+        db, actor_user=user, target_org_id=org_id
+    )
+    return {
+        "id": org.id,
+        "name": org.name,
+        "lifecycle_status": org.lifecycle_status,
+        "is_active": org.is_active,
+        "archived_at": org.archived_at.isoformat() if org.archived_at else None,
+        "purge_after_at": org.purge_after_at.isoformat() if org.purge_after_at else None,
+    }
+
+
+@router.post("/{org_id}/restore")
+def restore_organization(
+    org_id: str,
+    auth: tuple[User, AuthSession] = Depends(get_current_session),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    user, _session = auth
+    org = tenant_isolation_service.restore_organization(
+        db, actor_user=user, target_org_id=org_id
+    )
+    return {
+        "id": org.id,
+        "name": org.name,
+        "lifecycle_status": org.lifecycle_status,
+        "is_active": org.is_active,
+        "archived_at": None,
+        "purge_after_at": None,
+    }
+
+
+@router.post("/{org_id}/transfer-ownership")
+def transfer_organization_ownership(
+    org_id: str,
+    payload: TransferOwnershipRequest,
+    auth: tuple[User, AuthSession] = Depends(get_current_session),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    user, _session = auth
+    org = tenant_isolation_service.transfer_ownership(
+        db,
+        actor_user=user,
+        target_org_id=org_id,
+        new_owner_user_id=payload.new_owner_user_id,
+    )
+    return {
+        "id": org.id,
+        "name": org.name,
+        "owner_user_id": org.owner_user_id,
+    }
+
+
+@router.delete("/{org_id}")
+def permanently_delete_organization(
+    org_id: str,
+    confirm_name: str = Query(..., min_length=1, max_length=160),
+    confirm_early_purge: bool = Query(default=False),
+    auth: tuple[User, AuthSession] = Depends(get_current_session),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    user, _session = auth
+    return tenant_isolation_service.permanently_delete_organization(
+        db,
+        actor_user=user,
+        target_org_id=org_id,
+        confirm_name=confirm_name,
+        confirm_early_purge=confirm_early_purge,
+    )
 
 
 # ---- Audit Logs (Admin only) ----

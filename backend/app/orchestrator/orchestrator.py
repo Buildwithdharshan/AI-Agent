@@ -10,7 +10,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
-from app.core.exceptions import ServiceUnavailableError
+from app.core.exceptions import AppError, ServiceUnavailableError
 from app.mcp.client import mcp_client
 from app.models.document import Document, DocumentVersion
 from app.models.tool_log import ToolExecutionLog
@@ -24,6 +24,11 @@ from app.services.global_retriever import (
     RetrievalError,
     context_validator,
     global_document_retriever,
+)
+from app.services.llm_providers import (
+    llm_provider_registry,
+    model_execution_metadata,
+    resolve_model_spec,
 )
 from app.services.llm_service import llm_service
 from app.services.memory_manager import memory_manager
@@ -703,6 +708,8 @@ class AIOrchestrator:
         force_rag: bool = False,
         tenant_ctx: Any = None,
         god_mode: bool = False,
+        provider: str | None = None,
+        model: str | None = None,
     ) -> AsyncIterator[dict[str, Any]]:
         """Execute orchestration pipeline yielding structured SSE event dicts."""
         org_id = tenant_ctx.organization_id if tenant_ctx is not None else None
@@ -793,7 +800,14 @@ class AIOrchestrator:
             return
 
         if verdict.category == "model_identity":
-            msg = build_model_identity_response()
+            id_spec = resolve_model_spec(provider, model)
+            id_meta = model_execution_metadata(id_spec)
+            msg = build_model_identity_response(
+                provider_label=id_spec.provider_label,
+                display_name=id_spec.display_name,
+                model_id=id_spec.model_id,
+                inference=id_spec.inference,
+            )
             yield {
                 "type": "meta",
                 "data": {
@@ -802,6 +816,8 @@ class AIOrchestrator:
                     "router_source": "security_guard",
                     "reasoning": "Harmless model identity query",
                     "requires_confirmation": False,
+                    "source_type": "general_ai",
+                    **id_meta,
                 },
             }
             yield {"type": "token", "data": {"token": msg}}
@@ -810,10 +826,14 @@ class AIOrchestrator:
                 "data": {
                     "content": msg,
                     "intent": "model_identity",
-                    "model": llm_service.model,
+                    "model": id_spec.model_id,
                     "sources": [],
                     "tools": [],
-                    "metadata": {"public_model_name": llm_service.model},
+                    "metadata": {
+                        "public_model_name": id_spec.model_id,
+                        "source_type": "general_ai",
+                        **id_meta,
+                    },
                 },
             }
             return
@@ -1310,19 +1330,38 @@ class AIOrchestrator:
             yield {"type": "status", "data": {"stage": "generating", "message": "Writing your answer..."}}
 
         full_text_parts: list[str] = []
+        used_model_name: str | None = None
+        used_model_meta: dict[str, str] = {}
         try:
-            async for token in llm_service.stream_chat(messages):
+            spec, token_stream = await llm_provider_registry.stream_chat(
+                messages,
+                provider=provider,
+                model_id=model,
+            )
+            used_model_name = spec.model_id
+            used_model_meta = model_execution_metadata(spec)
+            async for token in token_stream:
                 safe_tok = redact_secrets(token)
                 full_text_parts.append(safe_tok)
                 yield {"type": "token", "data": {"token": safe_tok}}
-        except ServiceUnavailableError as exc:
-            if tool_results:
-                fallback = redact_secrets(_format_deterministic_tool_response(tool_results))
-                full_text_parts.append(fallback)
-                yield {"type": "token", "data": {"token": fallback}}
-            else:
-                yield {"type": "error", "data": {"code": exc.code, "message": exc.message}}
-                return
+        except (ServiceUnavailableError, AppError) as exc:
+            logger.warning(
+                "llm_stream_failed conversation_id=%s requested_provider=%s requested_model=%s code=%s fallback_reason=none",
+                conversation_id,
+                provider or "default",
+                model or "default",
+                exc.code,
+            )
+            yield {
+                "type": "error",
+                "data": {
+                    "code": exc.code,
+                    "message": exc.message,
+                    "provider": provider,
+                    "model": model,
+                },
+            }
+            return
 
         raw_final = "".join(full_text_parts).strip()
         out_check = output_security_guard.validate(
@@ -1337,9 +1376,10 @@ class AIOrchestrator:
         final_content = out_check.content
         if decision.intent == "rag" and sources:
             logger.info(
-                "rag_answer_generated conversation_id=%s model=%s source_count=%d answer_chars=%d duration_ms=%.1f",
+                "rag_answer_generated conversation_id=%s provider=%s model=%s source_count=%d answer_chars=%d duration_ms=%.1f",
                 conversation_id,
-                llm_service.model,
+                used_model_meta.get("provider"),
+                used_model_name,
                 len(sources),
                 len(final_content),
                 (time.perf_counter() - gen_start) * 1000,
@@ -1349,7 +1389,7 @@ class AIOrchestrator:
             "data": {
                 "content": final_content,
                 "intent": decision.intent,
-                "model": llm_service.model,
+                "model": used_model_name,
                 "sources": [s.model_dump() for s in sources],
                 "tools": [t.model_dump() for t in tool_results],
                 "metadata": {
@@ -1360,6 +1400,7 @@ class AIOrchestrator:
                     "classification_ms": cls_ms,
                     "memory_ms": round(mem_ctx.latency_ms, 1),
                     "memory_used_count": len(mem_ctx.memories),
+                    **used_model_meta,
                     **({"saved_memories": saved_memories} if saved_memories else {}),
                     **({"output_flags": out_check.flags} if out_check.flags else {}),
                     **rag_meta,
@@ -1380,6 +1421,8 @@ class AIOrchestrator:
         force_rag: bool = False,
         tenant_ctx: Any = None,
         god_mode: bool = False,
+        provider: str | None = None,
+        model: str | None = None,
     ) -> dict[str, Any]:
         """Non-streaming orchestration returning the complete structured result."""
         org_id = tenant_ctx.organization_id if tenant_ctx is not None else None
@@ -1435,13 +1478,24 @@ class AIOrchestrator:
             }
 
         if verdict.category == "model_identity":
+            id_spec = resolve_model_spec(provider, model)
+            id_meta = model_execution_metadata(id_spec)
             return {
-                "content": build_model_identity_response(),
+                "content": build_model_identity_response(
+                    provider_label=id_spec.provider_label,
+                    display_name=id_spec.display_name,
+                    model_id=id_spec.model_id,
+                    inference=id_spec.inference,
+                ),
                 "intent": "model_identity",
-                "model": llm_service.model,
+                "model": id_spec.model_id,
                 "sources": [],
                 "tools": [],
-                "metadata": {"public_model_name": llm_service.model},
+                "metadata": {
+                    "public_model_name": id_spec.model_id,
+                    "source_type": "general_ai",
+                    **id_meta,
+                },
             }
 
         from app.services.conversation_state_service import handle_stateful_turn, record_displayed_tasks
@@ -1748,7 +1802,13 @@ class AIOrchestrator:
                 god_mode=god_mode,
                 memory_context=mem_ctx.context_block,
             )
-            answer = await llm_service.chat(messages, temperature=0.2)
+            answer, used_spec = await llm_provider_registry.chat(
+                messages,
+                provider=provider,
+                model_id=model,
+                temperature=0.2,
+            )
+            used_model_meta = model_execution_metadata(used_spec)
             out_check = output_security_guard.validate(
                 answer or NO_CONTEXT_MESSAGE,
                 sources=sources,
@@ -1758,10 +1818,11 @@ class AIOrchestrator:
                 organization_id=org_id,
                 user_id=user_id,
             )
-            model_used = llm_service.model
+            model_used = used_spec.model_id
             logger.info(
-                "rag_answer_generated conversation_id=%s model=%s source_count=%d answer_chars=%d duration_ms=%.1f",
+                "rag_answer_generated conversation_id=%s provider=%s model=%s source_count=%d answer_chars=%d duration_ms=%.1f",
                 conversation_id,
+                used_spec.provider,
                 model_used,
                 len(sources),
                 len(out_check.content),
@@ -1780,22 +1841,26 @@ class AIOrchestrator:
                     "classification_ms": cls_ms,
                     "memory_ms": round(mem_ctx.latency_ms, 1),
                     "memory_used_count": len(mem_ctx.memories),
+                    **used_model_meta,
                     **({"saved_memories": saved_memories} if saved_memories else {}),
                     **({"output_flags": out_check.flags} if out_check.flags else {}),
                     **rag_meta,
                 },
             }
         elif tool_results:
+            used_model_meta = {}
             if decision.intent == "multi_tool" and sources:
                 messages = build_tool_synthesis_messages(
                     user_query, [t.model_dump() for t in tool_results]
                 )
-                try:
-                    answer = await llm_service.chat(messages, temperature=0.2)
-                    model_used = llm_service.model
-                except ServiceUnavailableError:
-                    answer = _format_deterministic_tool_response(tool_results)
-                    model_used = f"mcp:{mcp_client.transport}"
+                answer, used_spec = await llm_provider_registry.chat(
+                    messages,
+                    provider=provider,
+                    model_id=model,
+                    temperature=0.2,
+                )
+                model_used = used_spec.model_id
+                used_model_meta = model_execution_metadata(used_spec)
             else:
                 answer = _format_deterministic_tool_response(tool_results)
                 model_used = f"mcp:{mcp_client.transport}"
@@ -1805,8 +1870,13 @@ class AIOrchestrator:
                 history=history,
                 memory_context=mem_ctx.context_block,
             )
-            answer = await llm_service.chat(messages)
-            model_used = llm_service.model
+            answer, used_spec = await llm_provider_registry.chat(
+                messages,
+                provider=provider,
+                model_id=model,
+            )
+            model_used = used_spec.model_id
+            used_model_meta = model_execution_metadata(used_spec)
 
         out_check = output_security_guard.validate(
             answer,
@@ -1831,6 +1901,7 @@ class AIOrchestrator:
                 "classification_ms": cls_ms,
                 "memory_ms": round(mem_ctx.latency_ms, 1),
                 "memory_used_count": len(mem_ctx.memories),
+                **used_model_meta,
                 **({"saved_memories": saved_memories} if saved_memories else {}),
                 **({"output_flags": out_check.flags} if out_check.flags else {}),
             },

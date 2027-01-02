@@ -41,6 +41,14 @@ class Settings(BaseSettings):
     ollama_num_ctx: int = Field(default=4096, ge=512, le=32768)
     ollama_enable_thinking: bool = False
 
+    # Groq Cloud LLM (OpenAI-compatible Chat Completions API)
+    groq_api_key: str = ""
+    groq_base_url: str = "https://api.groq.com/openai/v1"
+    groq_timeout_seconds: float = Field(default=90.0, ge=5.0, le=300.0)
+    groq_default_model: str = "openai/gpt-oss-120b"
+    groq_transcription_model: str = "whisper-large-v3-turbo"
+    groq_transcription_max_bytes: int = Field(default=25 * 1024 * 1024, ge=1024, le=25 * 1024 * 1024)
+
     # Embeddings
     embedding_model: str = "sentence-transformers/all-MiniLM-L6-v2"
     embedding_dimension: int = 384
@@ -77,6 +85,7 @@ class Settings(BaseSettings):
     refresh_token_ttl_days: int = Field(default=14, ge=1, le=90)
     password_reset_ttl_minutes: int = Field(default=30, ge=5, le=180)
     invitation_ttl_days: int = Field(default=7, ge=1, le=30)
+    org_soft_delete_retention_days: int = Field(default=30, ge=1, le=365)
     expose_dev_tokens: bool = False  # Set true ONLY in local dev when SMTP email is not configured
     rate_limit_requests_per_minute: int = Field(default=120, ge=10, le=5000)
 

@@ -1016,12 +1016,23 @@ def evaluate_user_input(
     )
 
 
-def build_model_identity_response() -> str:
-    """Return the dynamically configured public model name — never hidden prompts or secrets."""
+def build_model_identity_response(
+    *,
+    provider_label: str | None = None,
+    display_name: str | None = None,
+    model_id: str | None = None,
+    inference: str | None = None,
+) -> str:
+    """Return the dynamically selected public model identity — never hidden prompts or secrets."""
+    if provider_label and display_name:
+        if inference == "cloud":
+            id_note = f" (`{model_id}`)" if model_id and model_id != display_name else ""
+            return f"I am **Nexora AI**, powered by **{display_name}**{id_note} via **{provider_label}** cloud inference."
+        return f"I am **Nexora AI**, powered by **{display_name}** running locally through {provider_label}."
     settings = get_settings()
     model_name = settings.ollama_model
-    display_name = model_name[:1].upper() + model_name[1:] if model_name and model_name[:1].islower() else model_name
-    return f"I am **Nexora AI**, powered by **{display_name}** running locally through Ollama."
+    fallback_name = model_name[:1].upper() + model_name[1:] if model_name and model_name[:1].islower() else model_name
+    return f"I am **Nexora AI**, powered by **{fallback_name}** running locally through Ollama."
 
 
 def sanitize_untrusted_chunk(

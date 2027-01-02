@@ -120,7 +120,8 @@ export const api = {
     selectedDocumentId = null,
     selectedVersionId = null,
     confirmAction = false,
-    godMode = false,
+    provider = null,
+    model = null,
     signal,
     onEvent,
   }) {
@@ -137,7 +138,8 @@ export const api = {
         selected_document_id: selectedDocumentId || null,
         selected_version_id: selectedVersionId || null,
         confirm_action: confirmAction,
-        god_mode: Boolean(godMode),
+        provider: provider || null,
+        model: model || null,
       }),
       signal,
     });
@@ -451,6 +453,20 @@ export const api = {
     apiFetch(`${API_BASE}/integrations/telegram/status`).then(parseResponse),
   createTelegramLinkToken: () =>
     apiFetch(`${API_BASE}/integrations/telegram/link-token`, { method: 'POST' }).then(parseResponse),
+
+  // LLM Model Registry (live API availability status, no secrets)
+  listChatModels: () => apiFetch(`${API_BASE}/chat/models`).then(parseResponse),
+
+  // Voice-to-text transcription with automatic language detection (audio processed in memory only)
+  transcribeAudio: (audioBlob, filename = 'recording.webm', options = {}) => {
+    const form = new FormData();
+    form.append('file', audioBlob, filename);
+    return apiFetch(`${API_BASE}/chat/transcribe`, {
+      method: 'POST',
+      body: form,
+      signal: options.signal,
+    }).then(parseResponse);
+  },
 
   // Personalized DB-backed greeting (lightweight, zero LLM call)
   getGreeting: (localHour = null) => {

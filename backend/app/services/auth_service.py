@@ -33,7 +33,14 @@ from app.core.security import (
     hash_token,
     verify_password,
 )
-from app.models.document import Document
+from app.models.conversation import Conversation, Message
+from app.models.document import Document, DocumentChunk, DocumentProcessingJob, DocumentVersion, Embedding
+from app.models.memory import ConversationSummary, UserMemory
+from app.models.security_event import SecurityEvent
+from app.models.task import Task
+from app.models.telegram import TelegramConversation, TelegramLinkToken
+from app.models.tool_log import ToolExecutionLog
+from app.models.upload_session import UploadSession
 from app.models.tenant import (
     AuditLog,
     AuthSession,
@@ -178,6 +185,7 @@ class AuthenticationService:
                 OrganizationMember.user_id == user_id,
                 OrganizationMember.status == "active",
                 Organization.is_active.is_(True),
+                Organization.lifecycle_status == "active",
             )
             .order_by(Organization.created_at.asc())
         ).all()
@@ -198,6 +206,10 @@ class AuthenticationService:
                     "role": mem.role,
                     "permissions": perms,
                     "is_active": org.is_active,
+                    "lifecycle_status": org.lifecycle_status or "active",
+                    "owner_user_id": org.owner_user_id,
+                    "archived_at": org.archived_at,
+                    "purge_after_at": org.purge_after_at,
                     "created_at": org.created_at,
                 }
             )
@@ -239,7 +251,10 @@ class AuthenticationService:
                 name=organization_name.strip(),
                 slug=_unique_slug(db, organization_name.strip()),
                 created_by_user_id=user.id,
+                owner_user_id=user.id,
                 settings_json={},
+                is_active=True,
+                lifecycle_status="active",
             )
             db.add(org)
             db.flush()
@@ -559,6 +574,110 @@ class AuthenticationService:
 # ---- Tenant Isolation & Organization Management ----
 
 class TenantIsolationService:
+    MAX_HIERARCHY_DEPTH = 16
+
+    def get_ancestor_ids(self, db: Session, org_id: str) -> list[str]:
+        """Walk parent_organization_id upward safely (cycle-protected)."""
+        ancestors: list[str] = []
+        visited: set[str] = {org_id}
+        current_id: str | None = org_id
+        for _ in range(self.MAX_HIERARCHY_DEPTH):
+            org = db.get(Organization, current_id) if current_id else None
+            if org is None or not org.parent_organization_id:
+                break
+            parent_id = org.parent_organization_id
+            if parent_id in visited:
+                logger.error("Detected cycle in organization hierarchy involving %s", parent_id)
+                break
+            visited.add(parent_id)
+            ancestors.append(parent_id)
+            current_id = parent_id
+        return ancestors
+
+    def get_descendant_ids(self, db: Session, org_id: str) -> list[str]:
+        """BFS downward over managed organizations (cycle-protected, depth-bounded)."""
+        descendants: list[str] = []
+        visited: set[str] = {org_id}
+        frontier: list[str] = [org_id]
+        depth = 0
+        while frontier and depth < self.MAX_HIERARCHY_DEPTH:
+            depth += 1
+            children = list(
+                db.scalars(
+                    select(Organization.id).where(Organization.parent_organization_id.in_(frontier))
+                ).all()
+            )
+            next_frontier: list[str] = []
+            for cid in children:
+                if cid not in visited:
+                    visited.add(cid)
+                    descendants.append(cid)
+                    next_frontier.append(cid)
+            frontier = next_frontier
+        return descendants
+
+    def _is_active_admin_of(self, db: Session, user_id: str, org_id: str, *, require_active_org: bool = True) -> bool:
+        stmt = (
+            select(OrganizationMember.id)
+            .join(Organization, Organization.id == OrganizationMember.organization_id)
+            .where(
+                OrganizationMember.organization_id == org_id,
+                OrganizationMember.user_id == user_id,
+                OrganizationMember.role == ROLE_ADMIN,
+                OrganizationMember.status == "active",
+            )
+        )
+        if require_active_org:
+            stmt = stmt.where(
+                Organization.is_active.is_(True),
+                Organization.lifecycle_status == "active",
+            )
+        return db.scalar(stmt.limit(1)) is not None
+
+    def _has_active_ancestor_admin(self, db: Session, user_id: str, target_org_id: str) -> bool:
+        """Recursive check: True iff user is an active admin in any active ancestor organization."""
+        for ancestor_id in self.get_ancestor_ids(db, target_org_id):
+            if self._is_active_admin_of(db, user_id, ancestor_id, require_active_org=True):
+                return True
+        return False
+
+    def can_manage_organization(self, db: Session, user_id: str, target_org_id: str) -> bool:
+        """True if user is an active admin of the target org OR any active ancestor org.
+
+        Never allows child/sibling org admins to escalate upward or laterally.
+        """
+        if self._is_active_admin_of(db, user_id, target_org_id, require_active_org=True):
+            return True
+        return self._has_active_ancestor_admin(db, user_id, target_org_id)
+
+    def can_archive_or_delete_organization(self, db: Session, user_id: str, target_org_id: str) -> bool:
+        """Delete/archive authorization:
+        - Managed/branch orgs: ONLY an active admin of a higher-level active ancestor org.
+          (Branch admins cannot archive/delete their own branch to bypass oversight.)
+        - Root orgs: ONLY the current owner_user_id (or an active admin if owner_user_id is unset).
+        """
+        org = db.get(Organization, target_org_id)
+        if org is None:
+            return False
+        if org.parent_organization_id:
+            return self._has_active_ancestor_admin(db, user_id, target_org_id)
+        if org.owner_user_id:
+            return org.owner_user_id == user_id and self._is_active_admin_of(
+                db, user_id, target_org_id, require_active_org=False
+            )
+        return self._is_active_admin_of(db, user_id, target_org_id, require_active_org=False)
+
+    def can_transfer_ownership(self, db: Session, user_id: str, target_org_id: str) -> bool:
+        """Ownership transfer allowed for current owner or an active higher-level ancestor admin."""
+        org = db.get(Organization, target_org_id)
+        if org is None:
+            return False
+        if org.parent_organization_id and self._has_active_ancestor_admin(db, user_id, target_org_id):
+            return True
+        if org.owner_user_id:
+            return org.owner_user_id == user_id
+        return self._is_active_admin_of(db, user_id, target_org_id, require_active_org=False)
+
     def create_organization(
         self,
         db: Session,
@@ -566,15 +685,46 @@ class TenantIsolationService:
         owner_user: User,
         name: str,
         description: str | None = None,
+        parent_organization_id: str | None = None,
         session: AuthSession | None = None,
     ) -> Organization:
+        parent_id: str | None = None
+        if parent_organization_id:
+            parent_id = parent_organization_id.strip()
+            parent_org = db.get(Organization, parent_id)
+            if parent_org is None:
+                raise NotFoundError("Parent organization not found.", code="parent_organization_not_found")
+            if not parent_org.is_active or parent_org.lifecycle_status != "active":
+                raise AppError(
+                    "Cannot create a new organization under an archived organization.",
+                    status_code=409,
+                    code="parent_organization_archived",
+                )
+            if not self.can_manage_organization(db, owner_user.id, parent_id):
+                audit_log_service.record(
+                    db,
+                    action="organization.action_denied",
+                    organization_id=None,
+                    actor_user_id=owner_user.id,
+                    resource_type="organization",
+                    status="denied",
+                    details={"attempted": "create_under_unauthorized_parent"},
+                )
+                raise ForbiddenError(
+                    "You do not have permission to create an organization under this workspace.",
+                    code="parent_org_access_denied",
+                )
+
         org = Organization(
             name=name.strip(),
             slug=_unique_slug(db, name.strip()),
             description=(description or "").strip() or None,
             created_by_user_id=owner_user.id,
+            owner_user_id=owner_user.id,
+            parent_organization_id=parent_id,
             settings_json={},
             is_active=True,
+            lifecycle_status="active",
         )
         db.add(org)
         db.flush()
@@ -587,7 +737,7 @@ class TenantIsolationService:
             invited_by_user_id=owner_user.id,
         )
         db.add(mem)
-        if session is not None:
+        if session is not None and not parent_id:
             session.active_organization_id = org.id
             db.add(session)
         db.commit()
@@ -599,9 +749,592 @@ class TenantIsolationService:
             actor_user_id=owner_user.id,
             resource_type="organization",
             resource_id=org.id,
+            details={"name": org.name, "parent_organization_id": parent_id},
+        )
+        if parent_id:
+            audit_log_service.record(
+                db,
+                action="organization.created",
+                organization_id=parent_id,
+                actor_user_id=owner_user.id,
+                resource_type="organization",
+                resource_id=org.id,
+                details={"name": org.name, "managed_org_id": org.id},
+            )
+        return org
+
+    def _revoke_org_sessions(self, db: Session, org_id: str, now: datetime) -> int:
+        active_sessions = list(
+            db.scalars(
+                select(AuthSession).where(
+                    AuthSession.active_organization_id == org_id,
+                    AuthSession.revoked_at.is_(None),
+                )
+            ).all()
+        )
+        for sess in active_sessions:
+            fallback_org = db.scalar(
+                select(OrganizationMember.organization_id)
+                .join(Organization, Organization.id == OrganizationMember.organization_id)
+                .where(
+                    OrganizationMember.user_id == sess.user_id,
+                    OrganizationMember.organization_id != org_id,
+                    OrganizationMember.status == "active",
+                    Organization.is_active.is_(True),
+                    Organization.lifecycle_status == "active",
+                )
+                .limit(1)
+            )
+            sess.active_organization_id = fallback_org
+            if fallback_org is None:
+                sess.revoked_at = now
+            db.add(sess)
+        return len(active_sessions)
+
+    def get_organization_dependencies(
+        self,
+        db: Session,
+        *,
+        actor_user_id: str,
+        target_org_id: str,
+    ) -> dict[str, Any]:
+        org = db.get(Organization, target_org_id)
+        if org is None:
+            raise NotFoundError("Organization not found.", code="organization_not_found")
+
+        active_children = int(
+            db.scalar(
+                select(func.count(Organization.id)).where(
+                    Organization.parent_organization_id == org.id,
+                    Organization.lifecycle_status == "active",
+                )
+            )
+            or 0
+        )
+        archived_children = int(
+            db.scalar(
+                select(func.count(Organization.id)).where(
+                    Organization.parent_organization_id == org.id,
+                    Organization.lifecycle_status != "active",
+                )
+            )
+            or 0
+        )
+        member_count = int(
+            db.scalar(
+                select(func.count(OrganizationMember.id)).where(
+                    OrganizationMember.organization_id == org.id,
+                    OrganizationMember.status == "active",
+                )
+            )
+            or 0
+        )
+        doc_count = int(
+            db.scalar(select(func.count(Document.id)).where(Document.organization_id == org.id)) or 0
+        )
+        conv_count = int(
+            db.scalar(select(func.count(Conversation.id)).where(Conversation.organization_id == org.id)) or 0
+        )
+        task_count = int(
+            db.scalar(select(func.count(Task.id)).where(Task.organization_id == org.id)) or 0
+        )
+        assign_count = int(
+            db.scalar(
+                select(func.count(MemberDocumentAssignment.id)).where(
+                    MemberDocumentAssignment.organization_id == org.id,
+                    MemberDocumentAssignment.is_active.is_(True),
+                )
+            )
+            or 0
+        )
+
+        authorized_lifecycle = self.can_archive_or_delete_organization(db, actor_user_id, org.id)
+        archive_blockers: list[str] = []
+        restore_blockers: list[str] = []
+        delete_blockers: list[str] = []
+
+        if not authorized_lifecycle:
+            msg = "Higher-level administrator authorization is required."
+            archive_blockers.append(msg)
+            restore_blockers.append(msg)
+            delete_blockers.append(msg)
+
+        if org.lifecycle_status != "active":
+            archive_blockers.append("Organization is already archived.")
+        elif active_children > 0:
+            archive_blockers.append(
+                f"Archive or relocate {active_children} active sub-organization(s) before archiving this organization."
+            )
+
+        if org.lifecycle_status == "active":
+            restore_blockers.append("Organization is already active.")
+        elif org.parent_organization_id:
+            parent_org = db.get(Organization, org.parent_organization_id)
+            if parent_org is None or not parent_org.is_active or parent_org.lifecycle_status != "active":
+                restore_blockers.append("Restore the managing organization above it first.")
+
+        if org.lifecycle_status == "active":
+            delete_blockers.append("Archive the organization before permanently deleting it.")
+        if active_children + archived_children > 0:
+            delete_blockers.append(
+                f"Remove {active_children + archived_children} dependent organization(s) before permanent deletion."
+            )
+
+        now = _utcnow()
+        in_recovery = bool(org.purge_after_at and _ensure_aware(org.purge_after_at) > now)
+
+        return {
+            "organization_id": org.id,
+            "organization_name": org.name,
+            "lifecycle_status": org.lifecycle_status or ("active" if org.is_active else "archived"),
+            "can_archive": len(archive_blockers) == 0,
+            "can_restore": len(restore_blockers) == 0,
+            "can_delete": len(delete_blockers) == 0,
+            "archive_blockers": archive_blockers,
+            "restore_blockers": restore_blockers,
+            "delete_blockers": delete_blockers,
+            "in_recovery_period": in_recovery,
+            "purge_after_at": org.purge_after_at,
+            "counts": {
+                "active_managed_orgs": active_children,
+                "archived_managed_orgs": archived_children,
+                "members": member_count,
+                "documents": doc_count,
+                "conversations": conv_count,
+                "tasks": task_count,
+                "assignments": assign_count,
+            },
+        }
+
+    def archive_organization(
+        self,
+        db: Session,
+        *,
+        actor_user: User,
+        target_org_id: str,
+    ) -> Organization:
+        org = db.get(Organization, target_org_id)
+        if org is None:
+            raise NotFoundError("Organization not found.", code="organization_not_found")
+        if not self.can_archive_or_delete_organization(db, actor_user.id, org.id):
+            audit_log_service.record(
+                db,
+                action="organization.action_denied",
+                organization_id=org.id,
+                actor_user_id=actor_user.id,
+                resource_type="organization",
+                resource_id=org.id,
+                status="denied",
+                details={"attempted": "archive"},
+            )
+            raise ForbiddenError(
+                "Only an authorized higher-level administrator or owner can archive this organization.",
+                code="org_archive_denied",
+            )
+        if org.lifecycle_status != "active":
+            raise AppError("Organization is already archived.", status_code=409, code="already_archived")
+
+        active_children = int(
+            db.scalar(
+                select(func.count(Organization.id)).where(
+                    Organization.parent_organization_id == org.id,
+                    Organization.lifecycle_status == "active",
+                )
+            )
+            or 0
+        )
+        if active_children > 0:
+            raise AppError(
+                f"Cannot archive while {active_children} active sub-organization(s) remain. Archive them first.",
+                status_code=409,
+                code="active_children_exist",
+            )
+
+        now = _utcnow()
+        retention_days = get_settings().org_soft_delete_retention_days
+        org.lifecycle_status = "archived"
+        org.is_active = False
+        org.archived_at = now
+        org.archived_by_user_id = actor_user.id
+        org.deleted_at = now
+        org.purge_after_at = now + timedelta(days=retention_days)
+        db.add(org)
+        sessions_updated = self._revoke_org_sessions(db, org.id, now)
+        db.commit()
+        db.refresh(org)
+
+        details = {
+            "name": org.name,
+            "retention_days": retention_days,
+            "purge_after_at": org.purge_after_at.isoformat() if org.purge_after_at else None,
+            "sessions_updated": sessions_updated,
+            "data_preserved": True,
+        }
+        audit_log_service.record(
+            db,
+            action="organization.archived",
+            organization_id=org.id,
+            actor_user_id=actor_user.id,
+            resource_type="organization",
+            resource_id=org.id,
+            details=details,
+        )
+        if org.parent_organization_id:
+            audit_log_service.record(
+                db,
+                action="organization.archived",
+                organization_id=org.parent_organization_id,
+                actor_user_id=actor_user.id,
+                resource_type="organization",
+                resource_id=org.id,
+                details=details,
+            )
+        return org
+
+    def restore_organization(
+        self,
+        db: Session,
+        *,
+        actor_user: User,
+        target_org_id: str,
+    ) -> Organization:
+        org = db.get(Organization, target_org_id)
+        if org is None:
+            raise NotFoundError("Organization not found.", code="organization_not_found")
+        if not self.can_archive_or_delete_organization(db, actor_user.id, org.id):
+            audit_log_service.record(
+                db,
+                action="organization.action_denied",
+                organization_id=org.id,
+                actor_user_id=actor_user.id,
+                resource_type="organization",
+                resource_id=org.id,
+                status="denied",
+                details={"attempted": "restore"},
+            )
+            raise ForbiddenError(
+                "Only an authorized higher-level administrator or owner can restore this organization.",
+                code="org_restore_denied",
+            )
+        if org.lifecycle_status == "active" and org.is_active:
+            raise AppError("Organization is already active.", status_code=409, code="already_active")
+
+        if org.parent_organization_id:
+            parent_org = db.get(Organization, org.parent_organization_id)
+            if parent_org is None or not parent_org.is_active or parent_org.lifecycle_status != "active":
+                raise AppError(
+                    "Cannot restore this organization while its managing organization is archived.",
+                    status_code=409,
+                    code="parent_organization_archived",
+                )
+
+        org.lifecycle_status = "active"
+        org.is_active = True
+        org.archived_at = None
+        org.archived_by_user_id = None
+        org.deleted_at = None
+        org.purge_after_at = None
+        db.add(org)
+        db.commit()
+        db.refresh(org)
+
+        audit_log_service.record(
+            db,
+            action="organization.restored",
+            organization_id=org.id,
+            actor_user_id=actor_user.id,
+            resource_type="organization",
+            resource_id=org.id,
             details={"name": org.name},
         )
+        if org.parent_organization_id:
+            audit_log_service.record(
+                db,
+                action="organization.restored",
+                organization_id=org.parent_organization_id,
+                actor_user_id=actor_user.id,
+                resource_type="organization",
+                resource_id=org.id,
+                details={"name": org.name},
+            )
         return org
+
+    def transfer_ownership(
+        self,
+        db: Session,
+        *,
+        actor_user: User,
+        target_org_id: str,
+        new_owner_user_id: str,
+    ) -> Organization:
+        org = db.get(Organization, target_org_id)
+        if org is None:
+            raise NotFoundError("Organization not found.", code="organization_not_found")
+        if not self.can_transfer_ownership(db, actor_user.id, org.id):
+            audit_log_service.record(
+                db,
+                action="organization.action_denied",
+                organization_id=org.id,
+                actor_user_id=actor_user.id,
+                resource_type="organization",
+                resource_id=org.id,
+                status="denied",
+                details={"attempted": "transfer_ownership"},
+            )
+            raise ForbiddenError(
+                "Only the current owner or a higher-level administrator can transfer ownership.",
+                code="org_transfer_denied",
+            )
+
+        target_mem = db.scalar(
+            select(OrganizationMember).where(
+                OrganizationMember.organization_id == org.id,
+                OrganizationMember.user_id == new_owner_user_id,
+                OrganizationMember.status == "active",
+            )
+        )
+        if target_mem is None:
+            raise NotFoundError("New owner must be an active member of this organization.", code="owner_not_member")
+        if target_mem.role != ROLE_ADMIN:
+            raise ValidationAppError(
+                "Promote the user to administrator before transferring organization ownership.",
+                code="owner_must_be_admin",
+            )
+
+        previous_owner_id = org.owner_user_id
+        org.owner_user_id = new_owner_user_id
+        db.add(org)
+        db.commit()
+        db.refresh(org)
+
+        details = {
+            "previous_owner_id": previous_owner_id,
+            "new_owner_id": new_owner_user_id,
+        }
+        audit_log_service.record(
+            db,
+            action="organization.ownership_transferred",
+            organization_id=org.id,
+            actor_user_id=actor_user.id,
+            resource_type="organization",
+            resource_id=org.id,
+            details=details,
+        )
+        if org.parent_organization_id:
+            audit_log_service.record(
+                db,
+                action="organization.ownership_transferred",
+                organization_id=org.parent_organization_id,
+                actor_user_id=actor_user.id,
+                resource_type="organization",
+                resource_id=org.id,
+                details=details,
+            )
+        return org
+
+    def permanently_delete_organization(
+        self,
+        db: Session,
+        *,
+        actor_user: User,
+        target_org_id: str,
+        confirm_name: str,
+        confirm_early_purge: bool = False,
+    ) -> dict[str, Any]:
+        org = db.get(Organization, target_org_id)
+        if org is None:
+            raise NotFoundError("Organization not found.", code="organization_not_found")
+        if not self.can_archive_or_delete_organization(db, actor_user.id, org.id):
+            audit_log_service.record(
+                db,
+                action="organization.action_denied",
+                organization_id=org.id,
+                actor_user_id=actor_user.id,
+                resource_type="organization",
+                resource_id=org.id,
+                status="denied",
+                details={"attempted": "permanent_delete"},
+            )
+            raise ForbiddenError(
+                "Only an authorized higher-level administrator or owner can permanently delete this organization.",
+                code="org_delete_denied",
+            )
+
+        if org.lifecycle_status == "active" or org.is_active:
+            raise AppError(
+                "Archive this organization before permanently deleting it.",
+                status_code=409,
+                code="archive_required_before_delete",
+            )
+
+        child_count = int(
+            db.scalar(
+                select(func.count(Organization.id)).where(Organization.parent_organization_id == org.id)
+            )
+            or 0
+        )
+        if child_count > 0:
+            raise AppError(
+                f"Cannot permanently delete while {child_count} dependent organization(s) still exist.",
+                status_code=409,
+                code="dependent_organizations_exist",
+            )
+
+        if (confirm_name or "").strip() != org.name:
+            raise ValidationAppError(
+                "Confirmation name does not match the organization name exactly.",
+                code="confirmation_mismatch",
+            )
+
+        now = _utcnow()
+        in_recovery = bool(org.purge_after_at and _ensure_aware(org.purge_after_at) > now)
+        if in_recovery and not confirm_early_purge:
+            raise AppError(
+                "Organization is still inside its recovery period. Confirm early permanent deletion explicitly to proceed.",
+                status_code=409,
+                code="recovery_period_active",
+            )
+
+        deps = self.get_organization_dependencies(db, actor_user_id=actor_user.id, target_org_id=org.id)
+        deleted_snapshot = {
+            "deleted_organization_id": org.id,
+            "deleted_organization_name": org.name,
+            "deleted_organization_slug": org.slug,
+            "parent_organization_id": org.parent_organization_id,
+            "counts": deps["counts"],
+            "early_purge": in_recovery,
+        }
+        surviving_log_org_id = org.parent_organization_id
+
+        # Clear scoped rows explicitly so deletion works identically on PostgreSQL AND SQLite
+        for sess in db.scalars(select(AuthSession).where(AuthSession.active_organization_id == org.id)).all():
+            sess.active_organization_id = None
+            db.add(sess)
+        for mem in db.scalars(select(UserMemory).where(UserMemory.organization_id == org.id)).all():
+            mem.organization_id = None
+            db.add(mem)
+        for cs in db.scalars(select(ConversationSummary).where(ConversationSummary.organization_id == org.id)).all():
+            cs.organization_id = None
+            db.add(cs)
+        for tg in db.scalars(select(TelegramConversation).where(TelegramConversation.organization_id == org.id)).all():
+            tg.organization_id = None
+            db.add(tg)
+
+        org_doc_ids = list(db.scalars(select(Document.id).where(Document.organization_id == org.id)).all())
+        org_conv_ids = list(db.scalars(select(Conversation.id).where(Conversation.organization_id == org.id)).all())
+
+        db.query(MemberDocumentAssignment).filter(MemberDocumentAssignment.organization_id == org.id).delete(synchronize_session=False)
+        db.query(UploadSession).filter(UploadSession.organization_id == org.id).delete(synchronize_session=False)
+        if org_doc_ids:
+            org_chunk_ids = list(db.scalars(select(DocumentChunk.id).where(DocumentChunk.document_id.in_(org_doc_ids))).all())
+            if org_chunk_ids:
+                db.query(Embedding).filter(Embedding.chunk_id.in_(org_chunk_ids)).delete(synchronize_session=False)
+            db.query(DocumentChunk).filter(DocumentChunk.document_id.in_(org_doc_ids)).delete(synchronize_session=False)
+            db.query(DocumentVersion).filter(DocumentVersion.document_id.in_(org_doc_ids)).delete(synchronize_session=False)
+        db.query(DocumentProcessingJob).filter(DocumentProcessingJob.organization_id == org.id).delete(synchronize_session=False)
+        db.query(Document).filter(Document.organization_id == org.id).delete(synchronize_session=False)
+        if org_conv_ids:
+            db.query(Message).filter(Message.conversation_id.in_(org_conv_ids)).delete(synchronize_session=False)
+        db.query(Conversation).filter(Conversation.organization_id == org.id).delete(synchronize_session=False)
+        db.query(Task).filter(Task.organization_id == org.id).delete(synchronize_session=False)
+        db.query(ToolExecutionLog).filter(ToolExecutionLog.organization_id == org.id).delete(synchronize_session=False)
+        db.query(SecurityEvent).filter(SecurityEvent.organization_id == org.id).delete(synchronize_session=False)
+        db.query(TelegramLinkToken).filter(TelegramLinkToken.organization_id == org.id).delete(synchronize_session=False)
+        db.query(OrganizationInvitation).filter(OrganizationInvitation.organization_id == org.id).delete(synchronize_session=False)
+        db.query(OrganizationMember).filter(OrganizationMember.organization_id == org.id).delete(synchronize_session=False)
+        db.query(AuditLog).filter(AuditLog.organization_id == org.id).delete(synchronize_session=False)
+
+        # Persist immutable deletion audit record OUTSIDE the deleted org so it survives deletion
+        surviving_audit = AuditLog(
+            organization_id=surviving_log_org_id,
+            actor_user_id=actor_user.id,
+            action="organization.permanently_deleted",
+            resource_type="organization",
+            resource_id=org.id,
+            status="success",
+            details_json=deleted_snapshot,
+        )
+        db.add(surviving_audit)
+        db.delete(org)
+        db.commit()
+        return deleted_snapshot
+
+    def list_managed_organizations(
+        self,
+        db: Session,
+        *,
+        actor_user_id: str,
+        root_org_id: str,
+        include_archived: bool = True,
+    ) -> list[dict[str, Any]]:
+        descendant_ids = self.get_descendant_ids(db, root_org_id)
+        if not descendant_ids:
+            return []
+        stmt = select(Organization).where(Organization.id.in_(descendant_ids)).order_by(Organization.created_at.asc())
+        if not include_archived:
+            stmt = stmt.where(Organization.lifecycle_status == "active", Organization.is_active.is_(True))
+        orgs = list(db.scalars(stmt).all())
+
+        out: list[dict[str, Any]] = []
+        for org in orgs:
+            owner = db.get(User, org.owner_user_id) if org.owner_user_id else None
+            member_count = int(
+                db.scalar(
+                    select(func.count(OrganizationMember.id)).where(
+                        OrganizationMember.organization_id == org.id,
+                        OrganizationMember.status == "active",
+                    )
+                )
+                or 0
+            )
+            doc_count = int(
+                db.scalar(select(func.count(Document.id)).where(Document.organization_id == org.id)) or 0
+            )
+            managed_count = int(
+                db.scalar(
+                    select(func.count(Organization.id)).where(Organization.parent_organization_id == org.id)
+                )
+                or 0
+            )
+            can_switch = (
+                org.is_active
+                and org.lifecycle_status == "active"
+                and db.scalar(
+                    select(OrganizationMember.id).where(
+                        OrganizationMember.organization_id == org.id,
+                        OrganizationMember.user_id == actor_user_id,
+                        OrganizationMember.status == "active",
+                    ).limit(1)
+                )
+                is not None
+            )
+            can_lifecycle = self.can_archive_or_delete_organization(db, actor_user_id, org.id)
+            out.append(
+                {
+                    "id": org.id,
+                    "name": org.name,
+                    "display_name": org.display_name,
+                    "slug": org.slug,
+                    "description": org.description,
+                    "lifecycle_status": org.lifecycle_status or ("active" if org.is_active else "archived"),
+                    "is_active": org.is_active,
+                    "owner_user_id": org.owner_user_id,
+                    "owner_name": (owner.display_name or owner.full_name) if owner else None,
+                    "owner_email": owner.email if owner else None,
+                    "archived_at": org.archived_at,
+                    "purge_after_at": org.purge_after_at,
+                    "member_count": member_count,
+                    "document_count": doc_count,
+                    "managed_count": managed_count,
+                    "can_switch": can_switch,
+                    "can_archive": can_lifecycle and org.lifecycle_status == "active" and managed_count == 0,
+                    "can_restore": can_lifecycle and org.lifecycle_status != "active",
+                    "can_delete": can_lifecycle and org.lifecycle_status != "active" and managed_count == 0,
+                    "can_transfer_ownership": self.can_transfer_ownership(db, actor_user_id, org.id),
+                    "created_at": org.created_at,
+                }
+            )
+        return out
 
     def resolve_tenant_context(
         self,
@@ -625,6 +1358,7 @@ class TenantIsolationService:
                 OrganizationMember.user_id == user.id,
                 OrganizationMember.status == "active",
                 Organization.is_active.is_(True),
+                Organization.lifecycle_status == "active",
             )
         ).first()
         if row is None:
@@ -943,6 +1677,10 @@ class TenantIsolationService:
 
         if inv.email.lower() != user.email.lower():
             raise ForbiddenError("This invitation was issued for a different email address.", code="invitation_email_mismatch")
+
+        target_org = db.get(Organization, inv.organization_id)
+        if target_org is None or not target_org.is_active or target_org.lifecycle_status != "active":
+            raise AppError("This organization is archived and cannot accept new members.", status_code=409, code="organization_archived")
 
         mem = db.scalar(
             select(OrganizationMember).where(

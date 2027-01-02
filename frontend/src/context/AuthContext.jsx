@@ -147,8 +147,8 @@ export function AuthProvider({ children }) {
   }, [clearSession]);
 
   const createOrganization = useCallback(
-    async (name, description = '') => {
-      const org = await saasApi.createOrganization(name, description);
+    async (name, description = '', parentOrgId = null) => {
+      const org = await saasApi.createOrganization(name, description, parentOrgId);
       runSessionCleanups('org_switch');
       tokenStore.setOrgId(org.id);
       const list = await saasApi.listOrganizations();
